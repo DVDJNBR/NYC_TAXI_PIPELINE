@@ -6,24 +6,19 @@ ce qui est affiché se recompose au même pas. Les trajets, le ruban, les flux
 et les cadrans montrent la même heure de la même journée, sinon ils ne
 disent rien.
 
-Trois bandes, et les commandes au milieu :
+Deux colonnes, et les commandes sous la carte :
 
     ┌───────────────┬───────────────────────────────┐
-    │ d'où l'on     │ carte à pics, colorée par le  │
-    │ part, où l'on │ temps de trajet               │
-    │ arrive        │                               │
-    ├───────────────┴───────────────────────────────┤
-    │ cycle · mesure · pas courant · lecture        │
-    ├───────────────┬───────────────────────────────┤
-    │ passagers     │                               │
-    ├───────────────┤ ruban qui défile              │
-    │ vitesse       │                               │
+    │ d'où l'on     │ carte des flux de taxis       │
+    │ part, où l'on │                               │
+    │ arrive        ├───────────────────────────────┤
+    │               │ zone · mesure · 24 h · lecture│
+    ├───────────────┼───────────────────────────────┤
+    │ cadrans       │ ruban qui défile              │
     └───────────────┴───────────────────────────────┘
 
-Les commandes sont au centre et non en tête : elles séparent ce qui situe
-— la carte, les trajets — de ce qui résume — les nombres, le ruban. Elles
-tombent ainsi à portée des deux, au lieu de surplomber l'un et d'abandonner
-l'autre en bas de page.
+Les deux panneaux-menus sont sous la carte et au-dessus du ruban : ils
+commandent ce qu'on voit des deux côtés, et la zone choisie filtre tout.
 
 Ce qui situe vient d'abord, et ce qui résume ensuite : on arrive sur la
 ville avant d'arriver sur ses nombres. Le ruban est en bas parce que c'est
@@ -61,7 +56,7 @@ import nyc_live
 # et la jante était rognée. Le ruban prend les vingt-six pixels de plus sans
 # rien y perdre — il n'a pas de hauteur propre, il s'étire.
 H_PLANS = 440
-H_CONTROLS = 70
+H_CONTROLS = nyc_live.CONTROLS_H
 H_CADRANS = 262
 
 
@@ -92,30 +87,31 @@ def render():
     # seule peut montrer en géographie.
     # La clé sert au CSS de nyc_theme : cette bande prend la hauteur
     # d'écran que les autres laissent, H_PLANS n'est que la valeur de départ.
-    with st.container(key="dash_plans"):
-        trips, city = st.columns([2, 3], gap="medium")
-    with trips:
-        nyc_live.flows(
-            height=H_PLANS,
-            title="Courses par heure entre secteurs",
-        )
-    with city:
-        nyc_live.taxi_city(
-            height=H_PLANS,
-            title="Courses par heure entre zones",
-            legend=True,
-        )
-
-    nyc_live.controls(height=H_CONTROLS)
-
-    # Moitié-moitié, et non deux cinquièmes : les deux dessins portent leur
-    # légende à côté d'eux, et à deux cinquièmes elle passait dessous. Le
-    # ruban, lui, lit ses vingt-quatre barres aussi bien sur la moitié de la
-    # page.
-    numbers, ribbon = st.columns([1, 1], gap="medium")
-    with numbers:
+    # Deux colonnes. À gauche ce qui se lit d'un coup d'œil : les échanges
+    # entre secteurs, puis les cadrans. À droite la carte, les deux
+    # panneaux-menus juste dessous, puis le ruban, qui descend jusqu'au bas
+    # des cadrans. Les panneaux sont sous la carte et au-dessus du ruban :
+    # ils commandent les deux.
+    #
+    # Les clés servent au CSS de nyc_theme : le Sankey et la carte prennent
+    # la hauteur d'écran que les autres blocs laissent, H_PLANS n'est que la
+    # valeur de départ.
+    left, right = st.columns([9, 11], gap="medium")
+    with left:
+        with st.container(key="dash_plans"):
+            nyc_live.flows(
+                height=H_PLANS,
+                title="Courses par heure entre secteurs",
+            )
         nyc_live.kpis(height=H_CADRANS)
-    with ribbon:
+    with right:
+        with st.container(key="dash_map"):
+            nyc_live.taxi_city(
+                height=H_PLANS - H_CONTROLS - 16,
+                title="Dispersion des courses à travers New York",
+                legend=True,
+            )
+        nyc_live.controls(height=H_CONTROLS)
         nyc_live.profile(
             height=H_CADRANS,
             # Ce titre ne vit qu'une image : le composant le réécrit dès

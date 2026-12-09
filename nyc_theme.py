@@ -717,7 +717,14 @@ def inject_css():
            rétrécit et la bande reste à 440. */
         .st-key-dash_plans .stElementContainer:has(iframe),
         .st-key-dash_plans iframe {{
-            height: max(300px, calc(100dvh - 490px)) !important;
+            height: max(300px, calc(100dvh - 420px)) !important;
+            flex-basis: auto !important;
+        }}
+        /* La carte cède aux panneaux-menus posés sous elle leur ligne et
+           l'écart qui suit, pour finir avec le ruban au bas des cadrans. */
+        .st-key-dash_map .stElementContainer:has(iframe),
+        .st-key-dash_map iframe {{
+            height: max(224px, calc(100dvh - 496px)) !important;
             flex-basis: auto !important;
         }}
 

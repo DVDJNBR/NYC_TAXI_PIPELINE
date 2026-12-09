@@ -163,7 +163,7 @@ def available() -> bool:
 # Numéro de forme du payload. Il entre dans la clé du cache : sans lui, un
 # changement de structure ne serait pas vu tant que les agrégats ne sont pas
 # reconstruits, et le composant lirait un fichier à l'ancien format.
-PAYLOAD_VERSION = 19
+PAYLOAD_VERSION = 21
 
 
 @st.cache_data(show_spinner=False)
@@ -223,9 +223,17 @@ def _compute() -> dict:
     STATIC.mkdir(exist_ok=True)
     (STATIC / "nyc_live.bin").write_bytes(b"".join(blobs))
 
+    # Les mêmes séries que la ville, quartier par quartier de départ : un
+    # clic sur un quartier fait parler les cadrans et le ruban de lui seul.
+    area_of = nyc_zones.areas()
+    zc_area = zc["ZONE_ID"].map(area_of)
+    by_area = {a: _city(zc[zc_area == a], od[od["PU_AREA"] == a])
+               for a in nyc_zones.AREAS}
+
     meta = {
         "zones": [
             {"id": z, "name": geo[z]["name"], "borough": geo[z]["borough"],
+             "area": area_of.get(z),
              "lon": geo[z]["lon"], "lat": geo[z]["lat"],
              "polygon": _outer_ring(geo[z]["geometry"])}
             for z in kept
@@ -233,6 +241,7 @@ def _compute() -> dict:
         "measures": MEASURES,
         "cycles": {k: {**v, "scales": scales[k]} for k, v in CYCLES.items()},
         "city": _city(zc, od),
+        "cityByArea": by_area,
         "dur": _dur(dur),
         "flows": _flows(od),
         "areas": nyc_zones.AREAS,
@@ -309,13 +318,21 @@ def _city(zc: pd.DataFrame, od: pd.DataFrame) -> dict:
             "Relancer scripts/J_build_cycles.py."
         )
     out = {}
-    for scope, cycle in CYCLES.items():
-        part = zc[zc["SCOPE"] == scope]
+    # « all » est la période entière en un seul pas : les vingt-quatre heures
+    # de la journée type sommées, puis les mêmes rapports. Les cadrans le
+    # lisent depuis qu'ils ne suivent plus l'horloge.
+    steps = [(k, v["steps"]) for k, v in CYCLES.items()] + [("all", 1)]
+    for scope, n in steps:
+        if scope == "all":
+            part = zc[zc["SCOPE"] == "hour"].assign(SCOPE="all", STEP=0)
+            od_s = od[od["SCOPE"] == "hour"].assign(SCOPE="all", STEP=0)
+        else:
+            part, od_s = zc[zc["SCOPE"] == scope], od
         # Les milles parcourus, zone par zone, avant de sommer : AVG_DISTANCE
         # est une moyenne, et une somme de moyennes ne veut rien dire.
         part = part.assign(MILES=part["AVG_DISTANCE"] * part["TOTAL_TRIPS"])
         g = (part.groupby("STEP")[CITY_COLUMNS].sum()
-                 .reindex(range(cycle["steps"])).fillna(0.0))
+                 .reindex(range(n)).fillna(0.0))
         pax = g["TRIPS_PAX"].replace(0.0, np.nan)
         pay = g["TRIPS_PAY"].replace(0.0, np.nan)
         trips = g["TOTAL_TRIPS"].replace(0.0, np.nan)
@@ -359,7 +376,7 @@ def _city(zc: pd.DataFrame, od: pd.DataFrame) -> dict:
             # au lieu d'en occuper deux à dire la même chose.
             "mile": g["TOTAL_REVENUE"] / miles,
         }
-        series.update(_air(od, scope, cycle["steps"]))
+        series.update(_air(od_s, scope, n))
         out[scope] = {k: [round(float(x), 4) for x in v.fillna(0.0)]
                       for k, v in series.items()}
     return out
@@ -562,7 +579,7 @@ def controls(height: int = 160, scope: str = "hour",
 
 
 def kpis(height: int = 160) -> None:
-    """Quatre nombres qui suivent le pas de l'horloge."""
+    """Quatre cadrans sur la période entière."""
     meta()
     st.iframe(_html(_KPIS, _cfg()), height=height)
 
@@ -629,14 +646,14 @@ def taxi_city(height: int = 460, title: str = "",
 
 
 def profile(height: int = 240, title: str = "", hint: str = "") -> None:
-    """Le ruban de barres qui défile vers la gauche."""
+    """Le ruban des vingt-quatre heures, figé."""
     meta()
     st.iframe(_html(_PROFILE, _cfg(head=_head(title, hint))), height=height)
 
 
 def flows(height: int = 300, title: str = "", hint: str = "",
           legend: bool = False) -> None:
-    """Les flux entre arrondissements, nœuds figés, rubans animés."""
+    """Les flux entre arrondissements, sur la période entière."""
     meta()
     st.iframe(
         _html(_FLOWS, _cfg(head=_head(title, hint), legend=legend)),
@@ -670,7 +687,8 @@ _SHELL = r"""
      sur toute la page. */
   #head b { display: block; font-size: 0.64rem; font-weight: 400;
             letter-spacing: 0.09em; text-transform: uppercase; }
-  #head i { display: block; font-size: 0.72rem; font-style: normal; }
+  #head i { display: block; font-size: 0.58rem; font-style: normal; opacity: 0.8;
+            margin-top: 1px; }
   /* La légende vit au bas de l'iframe, en surimpression, pour la même
      raison que le titre. Les deux blocs du bas portent la même : ce sont
      les mêmes secteurs dans les mêmes couleurs, et c'est elle qui fait que
@@ -682,6 +700,24 @@ _SHELL = r"""
                  white-space: nowrap; }
   #legend i { width: 8px; height: 8px; border-radius: 2px;
               flex: 0 0 auto; }
+  /* La légende de la carte. */
+  #legend.key { display: block; left: 8px; right: auto; bottom: 8px;
+                padding: 3px 6px; border-radius: 3px; font-size: 8px;
+                line-height: 1; }
+  .key p { margin: 0; display: flex; align-items: center; height: 12px;
+           white-space: nowrap; }
+  /* Une colonne pour les pictogrammes. */
+  .key u { display: flex; align-items: center; gap: 3px; width: 22px;
+           margin-right: 6px; text-decoration: none; }
+  .key small { display: inline; margin: 0 0 0 4px; white-space: nowrap;
+               font-size: 8px; line-height: 1.35; opacity: 0.8;
+               }
+  .kf { overflow: hidden; }
+  .kf g { animation: kf 1.6s linear infinite; }
+  @keyframes kf { from { transform: translateX(-12px); } to { transform: translateX(26px); } }
+  @media (prefers-reduced-motion: reduce) {
+    .kf g { animation: none; transform: translateX(8px); }
+  }
 </style>
 <div id="load">…</div>
 <div id="head"></div>
@@ -749,7 +785,7 @@ const MEASURE_TITLE = { trips: "Courses par heure",
    la maquette de ville nomme déjà ainsi l'empreinte au sol de ses tours, et
    deux déclarations du même nom au premier niveau du script faisaient
    tomber le composant entier. */
-let LEGH = 0;
+let LEGH = 0, FARSEEN = [], SI_AT = null, EWR_AT = null;
 const LEG_EL = document.getElementById("legend");
 
 function drawLegend() {
@@ -843,6 +879,37 @@ let S = { scope: "hour", measure: "trips", step: 0, playing: !CALM,
 
 const channel = new BroadcastChannel(CFG.channel);
 
+/* Le quartier choisi, commun à toutes les iframes. Aucun d'entrée : le
+   panneau « Zone » dit « Toutes », et chaque iframe part de la ville entière
+   sans attendre qu'une autre le lui dise. Un clic sur le Sankey, la carte
+   ou le panneau le change partout ; null revient à la ville entière. */
+let ZONE = null;
+function setZone(z) {
+  ZONE = z || null;
+  channel.postMessage({ type: "zone", zone: ZONE });
+  if (READY && typeof onZone === "function") { onZone(); }
+}
+channel.addEventListener("message", e => {
+  const m = e.data;
+  if (!m || m.type !== "zone") { return; }
+  ZONE = m.zone || null;
+  if (READY && typeof onZone === "function") { onZone(); }
+});
+/* Le quartier survolé, sur le Sankey ou la carte. Il passe avant le
+   quartier choisi pour les compteurs, le temps du survol, puis rend la main. */
+let HOVERZ = null;
+channel.addEventListener("message", e => {
+  const m = e.data;
+  if (!m || m.type !== "hover" || (m.zone || null) === HOVERZ) { return; }
+  HOVERZ = m.zone || null;
+  if (READY && typeof onHoverZone === "function") { onHoverZone(); }
+});
+/* Les séries de ville du quartier survolé ou choisi, ou de la ville entière. */
+function cityOf() {
+  const z = HOVERZ || ZONE;
+  return (z && META.cityByArea && META.cityByArea[z]) || META.city;
+}
+
 function phase() {
   if (!S.playing) { return 0; }
   const ms = META.cycles[S.scope].ms;
@@ -923,410 +990,127 @@ __BODY__
 # Composant 1 — les boutons-panneaux, et l'horloge
 # ---------------------------------------------------------------------------
 def _controls_body() -> str:
-    """Les boutons du dashboard, en signalisation de voie rapide.
+    """Les deux panneaux-menus du dashboard, et l'horloge.
 
-    Ce sont eux qui disent où l'on va dans les données : la mesure à gauche,
-    le pas du cycle à droite. De jour ils prennent la signalisation qu'on lit
-    en roulant sur le Brooklyn-Queens Expressway — une armature d'acier, la
-    destination en cours sur tôle verte, les autres sur plaque blanche, et la
-    flèche de voie qui n'apparaît qu'au survol. Un panneau blanc indique ; il
-    n'oriente que lorsqu'on le regarde.
+    « Zone » choisit le secteur de départ, et tout le dashboard se filtre
+    dessus. « Mesure » choisit ce que comptent le ruban et la carte : des
+    courses ou des dollars, par heure. Chacun est un panneau de voie rapide
+    qui s'ouvre en menu : la flèche montre la droite quand il est fermé et
+    tourne vers le bas quand la liste s'ouvre. La liste a le même cadre et
+    le même rayon que le panneau.
 
-    Chaque groupe pend de sa propre travée, et il n'y a pas de montants : un
-    arceau fermé, pas des poteaux plantés sur le trottoir. L'armature est un
-    treillis — deux membrures et une course de croix de Saint-André — parce
-    qu'une barre lisse fait du plastique, et elle passe derrière le bord haut
-    des plaques, visible aux deux bouts du groupe.
+    La nuit, le panneau est vert, sous deux sources posées au-dessus qu'on
+    ne voit pas : seule leur lumière tombe sur la face. Le jour, c'est la
+    plaque blanche, sous une lumière de ciel inégale.
 
-    Elle est vue en léger plongeon vers son milieu : la ferme du fond est la
-    même ferme réduite autour du centre de la travée, et quatre entretoises
-    joignent les deux plans aux quatre coins. Sans elles, deux fermes ne font
-    que deux rectangles emboîtés.
-
-    Elle est dessinée en SVG mesuré par trussSvg(), à la largeur réelle du
-    groupe, parce qu'un nombre entier de panneaux est la seule façon de finir
-    la course sur un sommet. Forme, puis matière, puis ombres : la silhouette
-    est posée une fois dans un masque et tout le reste est peint à travers
-    elle, en rectangles pleins. Dessinée pièce par pièce, chaque recouvrement
-    se voyait.
-
-    Le pas courant est du mobilier lui aussi, mais pas un panneau : ce n'est
-    pas une destination. C'est une borne, posée entre les voies, au bas du
-    rail — un fût à sommet arrondi, bande de couleur en tête, chiffre en
-    noir. Les plaques pendent du portique, la borne tient au sol.
-
-    Les six plaques ont une seule taille, le mot centré dessus : une travée
-    se commande en série, et six largeurs au gabarit du texte faisaient six
-    objets là où il n'y en a qu'un, répété.
-
-    La flèche est celle d'une affectation de voies, posée sous le mot et non
-    à côté : droit devant sur la plaque en cours, à quarante-cinq degrés sur
-    les autres. Le MUTCD n'en connaît pas d'autres angles, et les deux
-    suffisent à dire « on y va » et « on y irait ».
-
-    De nuit, pas de portique : un panneau rétroréfléchissant sans phare pour
-    l'éclairer n'est qu'une plaque grise. La ligne garde alors le cerclage
-    chromé et le faisceau ambré du phare, et le clignotant au survol.
+    Le cycle reste à l'heure : le choix heure/jour/mois a été retiré avec la
+    ligne de commandes.
     """
-    m = nyc_theme.materials()
-    dark = m["mode"] == "dark"
+    dark = nyc_theme.materials()["mode"] == "dark"
     p = nyc_theme.palette()
-    accent = p["ACCENT"]
-
-    gantry = "" if dark else """
-  /* L'armature. Une travée en caisson par groupe de plaques, vue de face et
-     à peu près à la hauteur des panneaux : ils se boulonnent sur sa face
-     avant et la couvrent, sauf aux deux bouts du groupe.
-
-     Elle est dessinée par trussSvg(), en SVG mesuré, et non plus en dégradés
-     répétés. Un `repeating-linear-gradient` est un champ infini qu'on rogne à
-     la largeur du conteneur : la course de X s'arrêtait donc où elle tombait,
-     au milieu d'une barre. Pour finir sur un sommet il faut connaître la
-     largeur et y poser un nombre entier de panneaux.
-
-     Le dégagement à chaque bout vaut un panneau entier — sous cette valeur la
-     diagonale passe derrière la plaque avant d'avoir fini sa montée, et le X
-     se lit coupé. */
-  /* Les deux groupes prennent la même part du rail, et leurs plaques sont
-     centrées dedans. Ils comptaient deux plaques à gauche et trois à droite,
-     donc deux travées d'inégale portée : celle de gauche n'avait que cinq
-     panneaux de croix là où l'autre en avait sept, et le même objet se
-     lisait deux fois à deux échelles. Sur une voie rapide les travées d'un
-     même échangeur ont la même portée, et c'est le nombre de panneaux
-     suspendus qui change, pas la poutre. */
-  /* Une grille à trois colonnes et non `space-between` : les deux colonnes
-     en `1fr` sont égales, et leur plancher est le contenu le plus large des
-     deux. En flex, répartir l'espace restant à parts égales gardait l'écart
-     des contenus — deux plaques à gauche, trois à droite — et les travées
-     n'avaient pas la même portée : cinq panneaux de croix d'un côté, sept de
-     l'autre, le même objet lu à deux échelles. Sur une voie rapide les
-     travées d'un même échangeur ont la même portée, et c'est le nombre de
-     plaques suspendues qui change, pas la poutre. */
-  #rail { display: grid; grid-template-columns: 1fr auto 1fr;
-         align-items: center; }
-  .set { padding: 0 38px; min-width: 0; justify-content: center; }
-  .truss { position: absolute; left: 0; right: 0; top: 4px; height: 46px;
-          z-index: 0; opacity: 0.95; }
-  .beam { position: absolute; inset: 0; display: block; }
-  /* Deux ombres, une par plan, parce qu'une ombre est dure au contact et
-     molle avec la distance : la largeur de la pénombre suit le rapport entre
-     la distance de l'objet à la surface et sa distance à la lumière. La ferme
-     du fond est près du panneau blanc, celle de devant en est loin. La même
-     ombre pour les deux était le défaut.
-
-     `drop-shadow` et non `box-shadow` : le premier suit le contour réellement
-     dessiné — les diagonales et les vides entre elles — quand le second
-     n'ombre que la boîte de l'élément, un rectangle plein. */
-  .beam.far { filter:
-      drop-shadow(0.5px 1px 0.5px hsl(var(--sh) 22% / 0.46))
-      drop-shadow(1px 2px 1.5px hsl(var(--sh) 26% / 0.26)); }
-  .beam.near { filter:
-      drop-shadow(2px 4px 4px hsl(var(--sh) 30% / 0.26))
-      drop-shadow(4px 8px 10px hsl(var(--sh) 36% / 0.15)); }
-  /* La matière de l'acier galvanisé, masquée au métal seul. Étalée sur la
-     bande entière, elle remplissait les vides d'un voile gris et le croisé
-     disparaissait dessous. */
-  .spangle { mix-blend-mode: overlay; opacity: 0.55; }
-  .draw { mix-blend-mode: multiply; opacity: 0.231; }
-  .soil { mix-blend-mode: multiply; opacity: 0.303; }
-  /* Une travée se commande en une seule taille : les plaques sont
-     identiques, le mot centré dessus. */
-  .sign { box-sizing: border-box; flex: 0 0 auto; width: 104px;
-          text-align: center; padding: 11px 6px 26px; }
-"""
-
-    # De jour la plaque est un caisson d'aluminium extrudé : tôle peinte,
-    # bord blanc intérieur à la norme, et aucune fixation visible — la face
-    # d'un panneau de direction est lisse.
-    #
-    # Elle portait aussi deux joncs chromés de deux pixels en haut et en bas,
-    # reste de la plaque de rue sertie dans ses rails. Ils occupaient les
-    # mêmes arêtes que l'arête roulée du caisson, donc chaque bord avait deux
-    # contours. Un objet à la fois.
-    WHITE_FACE = ("linear-gradient(152deg, #ffffff 0%, #f6f6f4 46%,"
-                  " #ececeb 100%)")
-
-    def plate(face):
-        if dark:
-            return ""
-        return f"background-image: {face};"
-
-    on_face = plate(m["sign_face"])
-    on_ink = accent if dark else m["sign_ink"]
-    off_face = plate(WHITE_FACE)
-    off_ink = p["TEXT_DIM"] if dark else "#15151a"
-
-    # Les arêtes du caisson et l'ombre portée, sous une seule lumière.
-    #
-    # L'ombre portée n'avait aucun décalage horizontal alors que la lumière
-    # vient de la gauche, et elle était grise sur un fond chaud. Une ombre
-    # tombe du côté opposé à sa source, son décalage vertical vaut le double
-    # de l'horizontal, et elle prend la teinte de ce sur quoi elle tombe,
-    # assombrie — le gris est le défaut qui trahit le calque. Les couches
-    # doublent maintenant à chaque fois, le flou suivant le décalage
-    # vertical, et la première est l'ombre de contact : le trait presque sans
-    # flou là où la plaque touche la poutre. C'est son absence qui fait
-    # flotter un objet.
-    #
-    # Sur les arêtes, le terme de Fresnel : une surface vue en incidence
-    # rasante réfléchit plus. Le bas et la droite du caisson ont donc un
-    # liseré clair malgré l'ombre, juste à l'intérieur du trait sombre. Un
-    # bord uniformément noir est le même défaut que l'ombre grise.
-    #
-    # Le reflet est légèrement froid et l'ombre franchement chaude : c'est ce
-    # que fait une lumière de ciel sur un sol clair.
-    #
-    # Rayon de courbure : la norme le prend à un douzième du petit côté, soit
-    # quatre pixels et demi ici.
-    caisson = "" if dark else """
-  :root { --sh: 32deg 14%; }
-  .sign { --sign-r: 5px; border: 0; border-radius: var(--sign-r);
-          box-shadow:
-            inset 0 1px 0 hsl(210deg 26% 98% / 0.52),
-            inset 1px 0 0 hsl(210deg 22% 97% / 0.24),
-            inset 0 -1px 0 hsl(var(--sh) 16% / 0.22),
-            inset -1px 0 0 hsl(var(--sh) 16% / 0.14),
-            inset 0 -2px 0 hsl(42deg 24% 86% / 0.20),
-            inset -2px 0 0 hsl(42deg 24% 86% / 0.12),
-            0.5px 1px 1px hsl(var(--sh) 26% / 0.44),
-            1px 2px 2px hsl(var(--sh) 30% / 0.26),
-            2px 4px 4px hsl(var(--sh) 34% / 0.18),
-            4px 8px 8px hsl(var(--sh) 38% / 0.11); }
-"""
-
-    # Le pas courant n'est pas une destination : il n'a donc pas de plaque.
-    # Il est posé entre les voies, à l'endroit où l'on trouve une borne — un
-    # fût trapu à sommet arrondi, bande de couleur en tête, chiffre en noir.
-    # Et une borne tient au sol : elle descend au bas du rail quand les
-    # panneaux pendent du portique.
-    STONE = ("linear-gradient(100deg, #fbfaf7 0%, #efede8 52%,"
-             " #e2dfd8 100%)")
-    clock = ("" if dark else f"""
-  #clock {{ align-self: flex-end; align-items: flex-end; gap: 8px; }}
-  #now {{ position: relative; z-index: 1; box-sizing: border-box;
-         width: 52px; min-width: 0; padding: 13px 0 5px;
-         text-align: center; font-size: 0.9rem; font-weight: 800;
-         text-transform: uppercase; letter-spacing: 0.02em; color: #15151a;
-         border-radius: 10px 10px 2px 2px;
-         background-image: linear-gradient(to bottom,
-             {p['BRICK']} 0%, color-mix(in srgb, {p['BRICK']} 82%, #000) 100%),
-             {STONE};
-         background-size: 100% 9px, 100% 100%;
-         background-position: top left, center;
-         background-repeat: no-repeat; }}
-  #play {{ position: relative; z-index: 1; width: 24px; flex: 0 0 24px;
-          padding: 3px 0; font-size: 0.64rem; border-radius: 2px;
-          background: {STONE}; color: #2a2a31;
-          border: 1px solid rgba(21, 21, 26, 0.22); }}
-""")
-
-    # La flèche d'affectation de voie a quitté cette feuille : elle était un
-    # masque CSS, donc une image tramée à dix-neuf pixels qu'on faisait
-    # tourner. À 90° elle tombait sur la grille des pixels et restait nette,
-    # à 45° elle s'empâtait — deux flèches qui ne se ressemblaient pas. C'est
-    # maintenant un <path> tourné dans le SVG, en vectoriel, dans la racine
-    # fantôme du composant. Voir laneSvg() et laneAngle().
-
-    # Les deux matières de nuit — cerclage chromé et clignotant — n'existent
-    # qu'en thème sombre, et il ne suffit pas de vider leur `content` en
-    # thème clair : ces règles visent les mêmes pseudo-éléments que la
-    # flèche, et une déclaration plus spécifique l'effaçait au survol.
-    # De nuit, la barre est une voiture vue de dessus. À gauche ce qu'on
-    # mesure : les phares, lumière blanc chaud qui ouvre la route. À droite le
-    # pas du cycle : les feux arrière, rouge brique, qui ne projettent rien.
-    # Un phare et un feu rouge ne se confondent jamais, et c'est ce qui
-    # distingue les deux groupes sans leur donner deux géométries.
-    #
-    # L'optique reste celle de la barre latérale : cerclage chromé contre le
-    # mot, flaque qui décroît vers la gauche, poussières qui dérivent dans le
-    # faisceau. Le clignotant, lui, devient un feu de recul — blanc et fixe.
-    # Un clignotant annonce qu'on va tourner ; ici on regarde une destination
-    # qu'on n'a pas prise.
-    dust = m["dust"]
-    # Un feu arrière est franchement rouge : c'est une lampe derrière un
-    # verre teinté, pas un mur de brique.
-    tail = "#e23b27"
-    # Un phare n'est pas ambré : il est blanc à peine chaud. L'ambre, lui,
-    # reste la couleur des feux de la ville, pas celle de la lumière projetée.
-    front = "#fff2d4"
-    # Le mot n'est pas rouge : il est éclairé par du rouge. C'est donc un
-    # blanc qui a pris la teinte de la lampe, pas la lampe elle-même — un
-    # libellé à la saturation du verre se lisait comme une alerte.
-    tail_ink = "#f6b2a0"
-    reverse = "#f4f1ea"
-
-    def pool(colour, near, mid, mid_at, far, to="left"):
-        """Flaque de lumière : elle décroît du cerclage vers le mot.
-
-        La fin est écrite `color-mix(... 0%, transparent)` et non `transparent`
-        tout court : le mot-clé vaut `rgba(0,0,0,0)`, et interpoler vers lui
-        traverse du noir, ce qui laissait un trait au bout du dégradé. La
-        couleur de fin est donc la même teinte, à opacité nulle.
-
-        Elle s'éteint aussi avant le bord : une flaque qui touche l'arête du
-        bouton y dessine une ligne nette, et une lumière n'a pas d'arête.
-        """
-        out = f"color-mix(in srgb, {colour} 0%, transparent)"
-        return (f"linear-gradient(to {to},"
-                f" color-mix(in srgb, {colour} {near}%, transparent) 0%,"
-                f" color-mix(in srgb, {colour} {mid}%, transparent) {mid_at}%,"
-                f" {out} {far}%, {out} 100%)")
-
-    def lamp(colour, strong, soft):
-        """Halo d'une source ponctuelle : un proche dense, un large diffus."""
-        return (f"0 0 5px 0 color-mix(in srgb, {colour} {strong}%, transparent),"
-                f" 0 0 16px 3px color-mix(in srgb, {colour} {soft}%, transparent)")
-
-    # Le mot est éclairé par sa propre lampe : blanc chaud sous le phare,
-    # rouge sous le feu arrière. Un libellé ambré au-dessus d'un verre rouge
-    # disait deux lumières là où il n'y en a qu'une.
-    lamp_ink = "" if not dark else (
-        f"#measures .sign.on {{ color: {front}; }}"
-        f" #scopes .sign.on {{ color: {tail_ink}; }}")
-
-    night = "" if not dark else f"""
-  /* Le texte se tient contre le métal : la place du cerclage est réservée
-     sur tous les boutons, sinon ils se décalent en s'allumant. */
-  /* Pas de bordure de nuit : le fond est peint jusque sous elle, et ce
-     dernier pixel se lisait comme un filet le long du bouton. */
-  .sign {{ padding-right: 17px; background-color: transparent;
-          border: 0; padding-left: 13px; border-radius: 0;
-          background-clip: padding-box; }}
-  #measures .sign.on {{ background-image: {pool(front, 26, 9, 44, 92)}; }}
-  /* Pleins phares : survoler la ligne déjà active monte l'intensité. */
-  #measures .sign.on:hover {{ background-image: {pool(front, 42, 18, 48, 92)}; }}
-  /* Un feu arrière éclaire ses abords, il n'ouvre pas la route : sa flaque
-     s'arrête à 42 % de la largeur quand celle du phare va au bout. */
-  /* Le feu arrière éclaire vers l'arrière : la voiture regarde à gauche, la
-     lumière part donc vers la droite. Sa lampe est côté intérieur, comme
-     celle des phares, et les deux groupes éclairent vers l'extérieur. */
-  #scopes .sign {{ padding-left: 17px; padding-right: 13px; }}
-  #scopes .sign.on {{ background-image: {pool(tail, 58, 20, 16, 44, 'right')}; }}
-  #scopes .sign.on:hover {{ background-image: {pool(tail, 80, 30, 18, 48, 'right')}; }}
-  /* Les poussières dérivent dans le faisceau, sinon ce sont des taches. Elles
-     vivent sur leur propre couche pour que la lumière, elle, ne bouge pas.
-     Rien derrière un feu arrière : il n'y a pas de faisceau où voir voler
-     quoi que ce soit. */
-  /* La poussière est découpée par son propre dégradé et non par un
-     `overflow: hidden` sur le bouton : un coin arrondi qui rogne un fond
-     laisse une couture d'un pixel le long de l'arête. */
-  #measures .sign.on::before {{
-      content: ""; position: absolute; inset: 0 3px 0 0; pointer-events: none;
-      background-image: {dust['image']};
-      background-size: {dust['size']};
-      background-repeat: {dust['repeat']};
-      background-position: {dust['start']};
-      animation: nyc-dust 7s linear infinite alternate; }}
-  @keyframes nyc-dust {{
-      from {{ background-position: {dust['start']}; }}
-      to   {{ background-position: {dust['end']}; }} }}
-  /* Le cerclage est une pièce et non un trait : une épaisseur, des bouts
-     arrondis, un retrait haut et bas qui le détache du bord. Devant c'est du
-     chrome ; derrière, le verre rouge du feu, qui s'éclaire lui-même. */
-  .sign.on::after {{
-      content: ""; position: absolute;
-      top: 1px; bottom: 1px; right: 0; width: 3px; border-radius: 2px; }}
-  #measures .sign.on::after {{
-      background: {m['metal']};
-      box-shadow: inset 0 0 0 0.5px rgba(255,255,255,0.08); }}
-  #scopes .sign.on::after {{
-      left: 0; right: auto;
-      background: {tail}; box-shadow: {lamp(tail, 85, 40)}; }}
-  /* À l'avant, le clignotant : survoler une destination où l'on ne va pas
-     encore, c'est signaler son intention d'y aller. Ambré, battant à 1,5 Hz —
-     la cadence d'un vrai feu, entre 60 et 120 battements par minute. */
-  #measures .sign:not(.on):hover::before {{
-      background-image: {pool(accent, 38, 15, 14, 28)};
-      animation: nyc-blink 0.68s linear infinite; }}
-  #measures .sign:not(.on):hover::after {{
-      background: {accent}; box-shadow: {lamp(accent, 85, 45)};
-      animation: nyc-blink 0.68s linear infinite; }}
-  @keyframes nyc-blink {{
-      0%, 42% {{ opacity: 1; }}
-      48%, 100% {{ opacity: 0; }} }}
-  @media (prefers-reduced-motion: reduce) {{
-      #measures .sign:not(.on):hover::before,
-      #measures .sign:not(.on):hover::after {{
-          animation: none; opacity: 0.55; }} }}
-  /* À l'arrière, le feu de recul : blanc, fixe, et court comme tout feu
-     arrière. Un clignotant annonce qu'on tourne ; un feu de recul dit
-     seulement qu'on regarde derrière. */
-  .sign:not(.on):hover::before {{
-      content: ""; position: absolute;
-      left: 0; right: 0; top: 50%; height: 18px; margin-top: -9px;
-      pointer-events: none;
-      background-image: {pool(reverse, 26, 10, 14, 30)}; }}
-  #scopes .sign:not(.on):hover::before {{
-      background-image: {pool(reverse, 26, 10, 14, 30, 'right')}; }}
-  #scopes .sign:not(.on):hover::after {{ left: 0; right: auto; }}
-  .sign:not(.on):hover::after {{
-      content: ""; position: absolute; top: 50%; right: 0;
-      width: 4px; height: 14px; margin-top: -7px;
-      border-radius: 2px; background: {reverse}; pointer-events: none;
-      box-shadow: {lamp(reverse, 50, 20)}; }}
-  @media (prefers-reduced-motion: reduce) {{
-      #measures .sign.on::before {{ animation: none; }} }}
-"""
+    if dark:
+        face = ("background: linear-gradient(180deg,#0a7049,#00573a 60%,#004a31);"
+                " box-shadow: inset 0 0 0 3px #004a31, inset 0 0 0 5px #f4f6f4,"
+                " 0 1px 0 #002a1c, 0 8px 18px rgba(0,0,0,.55);")
+        menu_bg = ("background: linear-gradient(180deg,#00573a,#004a31);"
+                   " box-shadow: inset 0 0 0 3px #004a31,"
+                   " inset 0 0 0 5px #f4f6f4, 0 12px 26px rgba(0,0,0,.7);")
+        ink, hover, chosen, bar = "#f4f6f4", "#0a7049", "#00603f", "#ffa62b"
+        shade = "linear-gradient(180deg,transparent 40%,rgba(0,0,0,.34))"
+        light = ("radial-gradient(22% 96% at 27% -4%,rgba(255,238,206,.8),"
+                 "rgba(255,238,206,.26) 46%,transparent 84%),"
+                 "radial-gradient(22% 96% at 73% -4%,rgba(255,238,206,.8),"
+                 "rgba(255,238,206,.26) 46%,transparent 84%)")
+        blend, glow = "screen", "0 0 6px rgba(255,238,206,.3)"
+    else:
+        white = ("background: linear-gradient(170deg,#f6f6f3 0%,#ecebe7 55%,"
+                 "#e1dfd9 100%); box-shadow: inset 0 0 0 3px #fff,"
+                 " inset 0 0 0 5px #3a3a42, .5px 1px 1px hsl(32 26% 14% / .44),"
+                 " 1px 2px 2px hsl(32 30% 14% / .26),"
+                 " 2px 4px 4px hsl(32 34% 14% / .18),"
+                 " 4px 8px 8px hsl(32 38% 14% / .11);")
+        face = menu_bg = white
+        ink, hover, chosen, bar = "#3a3a42", "#ebe9e4", "#e2dfd8", "#f08c00"
+        shade = ("linear-gradient(180deg,transparent 52%,rgba(70,56,40,.1)),"
+                 "radial-gradient(90% 70% at 100% 100%,rgba(70,56,40,.07),"
+                 "transparent 70%)")
+        light = ("linear-gradient(115deg,transparent 18%,rgba(255,255,255,.25) 30%,"
+                 "rgba(255,255,255,.06) 44%,transparent 58%),"
+                 "radial-gradient(70% 90% at 12% -10%,rgba(255,255,255,.85),"
+                 "transparent 62%),"
+                 "linear-gradient(180deg,rgba(214,228,242,.22),transparent 40%)")
+        blend, glow = "normal", "none"
 
     return (
-        rf"""
+        f"""
 <style>
-  /* Une seule ligne, trois groupes écartés aux extrémités : ce qu'on mesure
-     à gauche, l'horloge au milieu, le pas du cycle à droite. L'écart suffit
-     à les distinguer — ni intitulé « Cycle », ni intitulé « Mesure », qui ne
-     faisaient que nommer ce que les mots disaient déjà.
-
-     Le rail porte le portique : c'est lui qui donne au treillis sa largeur
-     et aux montants leurs deux bouts. Les plaques pendent de son bord haut,
-     donc elles s'alignent par le haut et non par le milieu — des panneaux
-     d'inégale profondeur sur une même poutre, pas trois boutons centrés. */
-  #wrap {{ position: absolute; inset: 0; display: flex; align-items: center;
-          padding: 0 2px; }}
-  #rail {{ position: relative; flex: 1 1 auto; display: flex;
-          align-items: center; justify-content: space-between; }}
-  #clock {{ display: flex; align-items: center; gap: 10px; }}
-  .set {{ position: relative; z-index: 1; display: flex;
-         align-items: flex-start; gap: 6px; }}
-  .sign {{ position: relative; z-index: 1; border: 1px solid transparent;
-          background: none; cursor: pointer; font: inherit;
-          font-size: 0.72rem; font-weight: {'600' if dark else '800'};
-          text-transform: uppercase; letter-spacing: 0.07em;
-          border-radius: 2px;
-          padding: {'6px 12px' if dark else '8px 14px 22px'};
-          color: {off_ink};
-          transition: color 0.18s ease;
-          {off_face} }}
-  .sign.on {{ color: {on_ink};
-             {"font-weight: 700; letter-spacing: 0.11em;" if dark else ""}
-             {on_face} }}
-  {lamp_ink}
-  .sign.on:hover {{ color: {on_ink}; }}
-  .sign:not(.on):hover {{ color: {p['TEXT_LIGHT'] if dark else '#15151a'}; }}
+  /* Le fond reste transparent : la liste déroulée agrandit l'iframe
+     par-dessus le ruban, et le ruban doit rester visible autour. */
+  html, body {{ background: transparent !important; overflow: visible; }}
+  #wrap {{ position: absolute; left: 0; right: 0; top: 0; height: {CONTROLS_H}px;
+          display: flex; align-items: center; gap: 30px; padding: 0 2px; }}
+  .pair {{ position: relative; display: flex; align-items: center; gap: 10px; }}
+  #zone, #measure {{ position: relative; }}
+  .ttl {{ font-size: 0.64rem; letter-spacing: 0.09em; text-transform: uppercase;
+         color: {p['TEXT_DIM']}; white-space: nowrap; }}
+  #clock {{ margin-left: auto; display: flex; align-items: center; gap: 10px; }}
   #play {{ font: inherit; font-size: 0.72rem; cursor: pointer; width: 30px;
-          padding: 5px 0; border-radius: 3px; flex: 0 0 30px;
-          background: {p['BG_PANEL']}; color: {p['TEXT_LIGHT']};
-          border: 1px solid {p['RULE']}; }}
-  #now {{ font-size: 1.15rem; font-weight: 600;
-         font-variant-numeric: tabular-nums; min-width: 72px;
-         text-align: right; color: {p['TEXT_LIGHT']}; }}
-  {gantry}
-  {caisson}
-  {clock}
-  {night}
+          padding: 5px 0; border-radius: 3px; background: {p['BG_PANEL']};
+          color: {p['TEXT_LIGHT']}; border: 1px solid {p['RULE']}; }}
+  .sign {{ position: relative; width: 184px; padding: 0; border: 0;
+          background: none; cursor: pointer; text-align: left; color: {ink};
+          font-family: Overpass, "Arial Narrow", sans-serif; }}
+  .sign:focus-visible {{ outline: 2px solid {bar}; outline-offset: 4px; }}
+  .face {{ position: relative; display: flex; align-items: center; gap: 8px;
+          border-radius: 7px; padding: 10px 9px 8px 12px; {face} }}
+  .face::before, .face::after {{ content: ""; position: absolute; inset: 0;
+          border-radius: 7px; pointer-events: none; }}
+  .face::before {{ background: {shade}; }}
+  .face::after {{ background: {light}; mix-blend-mode: {blend};
+                 transition: filter .25s; }}
+  .sign:hover .face::after {{ filter: brightness(1.2); }}
+  .word {{ position: relative; z-index: 1; flex: 1 1 auto; font-weight: 800;
+          font-size: 14px; letter-spacing: .06em; text-transform: uppercase;
+          line-height: 1.1; white-space: nowrap; text-shadow: {glow}; }}
+  .arrow {{ position: relative; z-index: 1; flex: 0 0 22px; width: 22px;
+           height: 22px; fill: {ink};
+           transition: transform .28s cubic-bezier(.3,.7,.3,1); }}
+  .sign[aria-expanded=true] .arrow {{ transform: rotate(90deg); }}
+  .sign:hover:not([aria-expanded=true]) .arrow {{ transform: translateX(3px); }}
+  .menu {{ position: absolute; z-index: 5; left: 0; top: calc(100% + 8px);
+          box-sizing: border-box; width: 184px; padding: 8px;
+          border-radius: 7px; {menu_bg}
+          transform-origin: top; animation: drop .18s ease-out; }}
+  .menu[hidden] {{ display: none; }}
+  @keyframes drop {{ from {{ opacity: 0; transform: scaleY(.9); }}
+                    to {{ opacity: 1; transform: none; }} }}
+  .menu button {{ display: flex; align-items: center;
+                 justify-content: space-between; width: 100%; border: 0;
+                 background: none; color: {ink}; cursor: pointer;
+                 font: 600 12px/1 Overpass, sans-serif; letter-spacing: .07em;
+                 text-transform: uppercase; padding: 6px 9px;
+                 border-radius: 4px; text-align: left; }}
+  .menu button:hover, .menu button:focus-visible {{ background: {hover};
+                                                    outline: none; }}
+  .menu button[aria-selected=true] {{ background: {chosen};
+                                     box-shadow: inset 3px 0 0 {bar}; }}
+  .menu svg {{ width: 14px; height: 14px; fill: {ink}; }}
+  @media (prefers-reduced-motion: reduce) {{
+    .arrow, .face::after {{ transition: none; }} .menu {{ animation: none; }} }}
 </style>
 <div id="wrap">
-  <div id="rail">
-    <div id="measures" class="set"></div>
-    <div id="clock">
-      <div id="now"></div>
-      <button id="play"></button>
-    </div>
-    <div id="scopes" class="set"></div>
-  </div>
+  <div class="pair"><span class="ttl">Zone :</span><div id="zone"></div></div>
+  <div class="pair"><span class="ttl">Mesure :</span><div id="measure"></div></div>
+  <div id="clock"><button id="play"></button></div>
 </div>
 """
-        + _CONTROLS_JS
+        + _CONTROLS_JS.replace("__H__", str(CONTROLS_H))
     )
+
+
+# Hauteur de la ligne des panneaux, fermés. L'iframe s'agrandit quand une
+# liste s'ouvre, puis revient à cette hauteur.
+CONTROLS_H = 60
 
 _CONTROLS_JS = r"""
 <script>
@@ -1366,551 +1150,89 @@ _CONTROLS_JS = r"""
   }
 })();
 
-/* <nyc-sign> — une plaque de rue.
-
-   Le panneau était un <button> dont toute la matière tenait dans des
-   dégradés CSS. Un dégradé est lisse, et une plaque de rue ne l'est pas :
-   elle est couverte d'un film de microbilles de verre qui a du grain, et ses
-   arêtes s'usent. C'est ce lissé qui la faisait reconnaître comme un dessin
-   et non comme un objet.
-
-   L'élément garde la tôle et les joncs sur son hôte — la feuille de style du
-   composant les pose comme avant, et c'est Python qui tient la palette. Il
-   ajoute dans sa racine fantôme deux calques de bruit réel, produits par
-   feTurbulence, et le mot dans la police des panneaux.
-
-   Pourquoi une racine fantôme : les deux calques sont du décor et ne doivent
-   jamais être atteints par une règle de la page, ni atteindre quoi que ce
-   soit. Et chaque plaque y porte ses propres identifiants de filtre, donc sa
-   propre graine de bruit — six plaques au grain identique se liraient comme
-   six copies d'une image.
-
-   L'hôte n'est plus un <button>, il en reprend donc le contrat : rôle,
-   tabulation, Entrée et Espace, et aria-pressed qui dit l'état. */
-const SIGN_CSS = `
-  :host { display: inline-block; position: relative; }
-  /* L'encre est sérigraphiée sur le film, pas posée dessus : elle prend donc
-     la même lumière. Le liseré est le ras de lettre — l'épaisseur d'encre
-     accroche la lumière sur son bord haut. Sur le vert, les lettres blanches
-     halent un peu : un film rétroréfléchissant diffuse sous le tracé, et
-     c'est à ça qu'on reconnaît une plaque éclairée d'une plaque imprimée. */
-  .t { position: relative; z-index: 3; display: block;
-       font-family: Overpass, "Helvetica Neue", Arial, sans-serif;
-       text-shadow: 0 0.5px 0 rgba(255,255,255,0.55),
-                    0 -0.5px 0.5px rgba(0,0,0,0.22); }
-  :host(.on) .t { text-shadow: 0 0 2px rgba(238,255,246,0.40),
-                               0 0.5px 0 rgba(0,0,0,0.30); }
-  /* La peau rogne tout le décor au rayon de la plaque. Sans elle, les SVG de
-     matière peignent un carré plein : un hôte ne rogne pas ses enfants, et le
-     grain comme l'usure débordaient aux quatre coins par-dessus l'arrondi. */
-  .skin { position: absolute; inset: 0; z-index: 1; overflow: hidden;
-          border-radius: inherit; pointer-events: none; }
-  /* Le grain du film passe par-dessus l'encre : il est à la surface, et
-     l'encre est dessous. Des lettres nettes sur une tôle grenue, c'était un
-     calque, pas une impression. */
-  .skin.over { z-index: 4; }
-  .ink { mix-blend-mode: overlay;
-         opacity: calc(var(--sign-grain, 0.15) * 0.45); }
-  /* Son rayon se déduit de celui de la plaque moins son retrait, sinon
-     l'écart entre l'arête du caisson et le bord blanc n'est plus constant
-     dans les angles. */
-  .edge { position: absolute; z-index: 2; pointer-events: none;
-          inset: calc(var(--sign-edge-w, 1.5px) * 2.6);
-          border: var(--sign-edge-w, 1.5px) solid var(--edge, #fff);
-          border-radius: max(0px, calc(var(--sign-r, 5px)
-                       - var(--sign-edge-w, 1.5px) * 2.6)); }
-  /* La rétroréflexion : le film renvoie la lumière vers sa source, donc la
-     tôle a un foyer hors axe et non un éclairement uniforme. Le foyer est
-     étiré en largeur — un film prismatique a une direction de billes, et un
-     halo rond se lit comme une bulle posée dessus.
-
-     Deux sources, pas une : le ciel en haut à gauche, et le rebond de la
-     chaussée en bas à droite, quatre fois plus faible. C'est ce second terme,
-     presque invisible, qui empêche le bas de tomber dans un noir plat. */
-  .sheen { position: absolute; z-index: 1; inset: 0; pointer-events: none;
-           mix-blend-mode: screen; opacity: var(--sign-sheen, 0.35);
-           background:
-             radial-gradient(150% 108% at 26% -26%,
-               rgba(255,255,255,0.78) 0%, rgba(255,255,255,0.24) 38%,
-               rgba(255,255,255,0.00) 68%),
-             radial-gradient(120% 70% at 78% 128%,
-               rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.00) 62%); }
-  /* L'ombre propre : le bas d'un panneau est plus sombre que le haut, parce
-     qu'il ne voit qu'une moitié de ciel. */
-  .ambient { position: absolute; z-index: 1; inset: 0; pointer-events: none;
-             background: linear-gradient(to bottom,
-               rgba(0,0,0,0) 58%, rgba(20,20,26,0.05) 100%); }
-  /* Le grain s'ajoute à la lumière de la tôle sans en changer la teinte ;
-     l'usure s'y soustrait. D'où superposition pour l'un, produit pour
-     l'autre. Chacun son SVG : un mix-blend-mode posé sur un <rect> à
-     l'intérieur ne fusionne qu'avec le SVG, et la tôle derrière ne voit
-     rien. */
-  .film { position: absolute; inset: 0; width: 100%; height: 100%;
-          pointer-events: none; z-index: 2; }
-  /* 0,15 et 0,11, après 0,26 et 0,20, après 0,42 et 0,30 au banc d'essai.
-     Les valeurs du banc étaient jugées sur une plaque seule et en grand. Six
-     plaques de 104 px côte à côte dans une bande de 70, le grain s'additionne
-     d'une plaque à l'autre et la rangée se lit comme sale.
-
-     Rien ne fait varier ces deux valeurs à l'exécution : elles ne sont
-     écrites nulle part ailleurs, et la graine du bruit est dérivée du rang de
-     la plaque, donc stable d'un rendu à l'autre. Le seul moment où le motif
-     change d'aspect est un changement de largeur de la fenêtre : la région du
-     filtre est donnée en pourcentage, donc la turbulence est rééchantillonnée
-     sur une autre boîte. */
-  .grain { mix-blend-mode: overlay; opacity: var(--sign-grain, 0.15); }
-  .wear { mix-blend-mode: multiply; opacity: var(--sign-wear, 0.11); }
-  /* La flèche d'affectation de voie, en vectoriel : l'angle vit dans le path
-     et l'élément ne porte que la translation. En masque CSS elle était une
-     image tramée qu'on faisait tourner, nette à 90° et empâtée à 45°. */
-  .lane { position: absolute; left: 50%; bottom: 6px; width: 19px;
-          height: 19px; margin-left: -9.5px; z-index: 3; overflow: visible;
-          fill: currentColor; opacity: 0; transform: translateY(-5px);
-          transition: opacity 0.16s ease,
-                      transform 0.26s cubic-bezier(0.22,0.7,0.3,1); }
-  :host(:hover) .lane, :host(.on) .lane {
-      opacity: 1; transform: translateY(0); }
-  @media (prefers-reduced-motion: reduce) {
-    .film, .ink { display: none; }
-    .lane, :host(:hover) .lane, :host(.on) .lane {
-        transition: opacity 0.16s ease; transform: none; } }
-`;
-
-/* La flèche d'affectation de voie est une pièce trapue, pas un chevron : sur
-   un panneau réel la tête fait trois fois la largeur du fût et la moitié de
-   la longueur totale. Le glyphe pointe à droite ; la rotation fait les
-   voies. */
 const ARROW_D = "M1 9.4h11V4L23 12l-11 8v-5.4H1z";
-
-/* La norme n'emploie que deux angles : tout droit vers le bas, ou la
-   bas-droite. La plaque en cours sort vers le bas, les autres en bas-droite,
-   et les deux groupes ont donc la même paire quel que soit leur nombre de
-   plaques. L'éventail à 135/90/45 faisait sortir Courses à 45° quand Heure
-   sortait à 135°, en miroir, parce que les groupes n'ont pas le même nombre
-   de plaques. */
-function laneAngle(active) { return active ? 90 : 45; }
-
-function laneSvg(deg) {
-  return '<svg class="lane" viewBox="0 0 24 24" aria-hidden="true"'
-    + ' focusable="false"><path d="' + ARROW_D + '"'
-    + ' transform="rotate(' + deg + ' 12 12)"/></svg>';
-}
-
-/* Une nappe de bruit : un SVG, un filtre, un rectangle. L'identifiant du
-   filtre porte la graine, sinon deux nappes du même document se partagent le
-   même filtre et toutes les plaques prennent le grain de la première. */
-function noiseLayer(cls, id, type, fq, oct, seed, table, mask) {
-  const f = "f" + id;
-  let out = '<svg class="' + cls + '" aria-hidden="true" focusable="false">'
-    + '<filter id="' + f + '" x="0" y="0" width="100%" height="100%"'
-    + ' color-interpolation-filters="sRGB">'
-    + '<feTurbulence type="' + type + '" baseFrequency="' + fq + '"'
-    + ' numOctaves="' + oct + '" seed="' + seed + '" result="n"/>'
-    + '<feColorMatrix in="n" type="saturate" values="0"/>'
-    + '<feComponentTransfer><feFuncA type="table" tableValues="' + table + '"/>'
-    + "</feComponentTransfer></filter>";
-  if (mask) {
-    /* L'usure se retient sur les arêtes : une tôle s'use là où elle frotte et
-       prend la pluie. Salie au centre, elle se lirait comme une tache. */
-    out += '<radialGradient id="e' + id + '" cx="50%" cy="50%" r="62%">'
-      + '<stop offset="0%" stop-color="#000"/>'
-      + '<stop offset="58%" stop-color="#000"/>'
-      + '<stop offset="100%" stop-color="#fff"/></radialGradient>'
-      + '<mask id="m' + id + '"><rect width="100%" height="100%"'
-      + ' fill="url(#e' + id + ')"/></mask>';
-  }
-  out += '<rect width="100%" height="100%" filter="url(#' + f + ')"'
-    + (mask ? ' mask="url(#m' + id + ')"' : "") + "/></svg>";
-  return out;
-}
-
-function plateFilm(seed) {
-  return noiseLayer("film grain", "g" + seed, "fractalNoise", "0.8", 4,
-                    seed, "0 0.75", false)
-    + noiseLayer("film wear", "w" + seed, "fractalNoise", "0.045", 2,
-                 seed + 97, "0 0 0.9", true);
-}
-
-/* Le grain qui passe au-dessus de l'encre. Plus fin et deux fois moins
-   appuyé que celui de la tôle : on le lit sur les lettres, pas à travers. */
-function inkFilm(seed) {
-  return noiseLayer("film ink", "i" + seed, "fractalNoise", "1.1", 3,
-                    seed + 53, "0 0.7", false);
-}
-
-class NycSign extends HTMLElement {
-  connectedCallback() {
-    if (this.dataset.ready) { return; }
-    this.dataset.ready = "1";
-    const seed = Number(this.dataset.seed || 0);
-    const root = this.attachShadow({ mode: "open" });
-    let html = "<style>" + SIGN_CSS + "</style>";
-    /* La matière n'existe que de jour. De nuit il n'y a pas de plaque mais un
-       phare : du grain sur une lumière n'aurait rien à grainer. */
-    if (CFG.mode === "light") {
-      html += '<div class="skin"><div class="sheen"></div>'
-        + '<div class="ambient"></div>'
-        + plateFilm(seed) + '<div class="edge"></div></div>';
-    }
-    html += '<span class="t"></span>';
-    if (CFG.mode === "light") {
-      html += laneSvg(Number(this.dataset.lane || 90))
-        + '<div class="skin over">' + inkFilm(seed) + "</div>";
-    }
-    root.innerHTML = html;
-    this.setAttribute("role", "button");
-    if (!this.hasAttribute("tabindex")) { this.setAttribute("tabindex", "0"); }
-    this.addEventListener("keydown", e => {
-      if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") {
-        e.preventDefault();
-        this.click();
-      }
-    });
-  }
-
-  set label(v) {
-    const t = this.shadowRoot && this.shadowRoot.querySelector(".t");
-    if (t) { t.textContent = v; }
-  }
-
-  /* L'angle vit dans le path et non dans un transform CSS : c'est ce qui le
-     garde net. Le changer veut donc dire réécrire l'attribut. */
-  set lane(deg) {
-    this.dataset.lane = String(deg);
-    const path = this.shadowRoot
-      && this.shadowRoot.querySelector(".lane path");
-    if (path) { path.setAttribute("transform", "rotate(" + deg + " 12 12)"); }
-  }
-}
-if (!customElements.get("nyc-sign")) {
-  customElements.define("nyc-sign", NycSign);
-}
-
-/* ------------------------------------------------------------------
-   L'armature, en trois temps : la forme, la matière, les ombres.
-
-   Elle était dessinée pièce par pièce — une membrure, puis une diagonale,
-   puis l'autre, chacune sa couleur. Chaque recouvrement se voyait, et à
-   quatre pixels d'épaisseur ça ne pardonne pas. Ici les pièces ne servent
-   qu'à définir une silhouette, posée une fois dans un masque ; tout ce qui
-   suit est peint à travers elle, en rectangles pleins. Aucune pièce ne
-   recouvre une autre, parce qu'il n'y a plus de pièces — il y a une
-   charpente.
-   ------------------------------------------------------------------ */
-const TRUSS_H = 46;     /* hauteur de la poutre */
-const CHORD = 5;        /* épaisseur d'une membrure */
-const BAR = 4;          /* épaisseur d'une diagonale */
-
-/* La perspective. On regarde le milieu de l'armature, donc le point de fuite
-   est au centre de la poutre et la ferme du fond est cette même ferme réduite
-   autour de ce point — en largeur comme en hauteur, d'un seul facteur. C'est
-   la projection exacte : un point à la distance x du centre se projette en
-   x·d/(d+t), où t est la profondeur du caisson et d la distance d'où on
-   regarde. Une homothétie, donc, et pas deux échelles séparées.
-
-   0,95 dit une profondeur de caisson d'un dix-neuvième de la distance
-   d'observation, soit sept pixels d'écart apparent aux deux bouts. C'est peu,
-   et c'est juste : une travée vue de loin est presque plate, et la profondeur
-   se lit à ses entretoises bien plus qu'à l'écart des fermes.
-
-   Sa maille compte un panneau de plus que celle de devant, pour que ses
-   croisements tombent entre ceux du premier plan et se voient par les vides :
-   à maille identique ils se superposaient exactement. */
-const FAR_S = 0.95;
-
-/* La lumière de la scène. Son rapport est deux de haut pour un de côté, le
-   même que celui de toutes les ombres portées — une scène ne tient que si ses
-   ombres partagent un seul rapport. */
-const LIGHT = [-0.4472, -0.8944];
-
-/* Une course de X posée où on veut : le plan du fond est la même ferme
-   réduite, donc il lui faut une origine. */
-function xRunAt(x0, y0, n, P, hTop, hBot) {
-  let up = "", dn = "";
-  for (let k = 0; k < n; k++) {
-    const a = x0 + k * P, b = a + P;
-    up += "M" + a.toFixed(2) + " " + (y0 + hBot).toFixed(2)
-        + "L" + b.toFixed(2) + " " + (y0 + hTop).toFixed(2);
-    dn += "M" + a.toFixed(2) + " " + (y0 + hTop).toFixed(2)
-        + "L" + b.toFixed(2) + " " + (y0 + hBot).toFixed(2);
-  }
-  return [up, dn];
-}
-
-/* La géométrie d'une ferme, centrée sur la poutre. `kw` échelonne la portée
-   et `k` la hauteur avec les épaisseurs. Elle est calculée en pixels réels et
-   non posée par un `transform`, pour que l'ombrage des tubes travaille aux
-   vraies épaisseurs.
-
-   La diagonale va jusqu'à l'axe de la membrure et non jusqu'à sa face
-   intérieure : arrêtée à la face, une barre de quatre pixels inclinée à
-   quarante-cinq degrés n'y touche que par un coin, et il reste une encoche à
-   la jonction. */
-function ferme(w, kw, k, n) {
-  const H = TRUSS_H;
-  const hh = H * k, ww = w * kw, chord = CHORD * k, bar = BAR * k;
-  const x0 = (w - ww) / 2, y0 = (H - hh) / 2;
-  const P = ww / n;
-  const [up, dn] = xRunAt(x0, y0, n, P, chord / 2, hh - chord / 2);
-  const ch = "M" + x0.toFixed(2) + " " + (y0 + chord / 2).toFixed(2)
-    + "L" + (x0 + ww).toFixed(2) + " " + (y0 + chord / 2).toFixed(2)
-    + "M" + x0.toFixed(2) + " " + (y0 + hh - chord / 2).toFixed(2)
-    + "L" + (x0 + ww).toFixed(2) + " " + (y0 + hh - chord / 2).toFixed(2);
-  return { x0: x0, y0: y0, ww: ww, hh: hh, chord: chord, bar: bar,
-           up: up, dn: dn, ch: ch };
-}
-
-function fermeShape(f) {
-  return '<path d="' + f.ch + '" stroke="#fff" stroke-width="' + f.chord
-    + '" fill="none"/>'
-    + '<path d="' + (f.up + f.dn) + '" stroke="#fff" stroke-width="' + f.bar
-    + '" fill="none"/>';
-}
-
-/* Les entretoises du caisson : les traverses qui relient la ferme de devant à
-   celle du fond. Vues d'où l'on est, elles rayonnent du point de fuite —
-   nulles au milieu de la poutre, où elles pointent droit sur nous, et les plus
-   longues aux deux bouts. Ce sont elles, et rien d'autre, qui font lire un
-   volume : sans elles les deux fermes ne sont que deux rectangles emboîtés.
-
-   Elles ne sont pas rognées au puits, puisqu'elles joignent les axes des
-   membrures, qui sont justement au bord de celui-ci. */
-function entretoises(near, far) {
-  const ay = near.chord / 2, by = near.hh - near.chord / 2;
-  const fay = far.y0 + far.chord / 2, fby = far.y0 + far.hh - far.chord / 2;
-  const seg = (x1, y1, x2, y2) => "M" + x1.toFixed(2) + " " + y1.toFixed(2)
-    + "L" + x2.toFixed(2) + " " + y2.toFixed(2);
-  return seg(near.x0, ay, far.x0, fay)
-    + seg(near.x0, by, far.x0, fby)
-    + seg(near.x0 + near.ww, ay, far.x0 + far.ww, fay)
-    + seg(near.x0 + near.ww, by, far.x0 + far.ww, fby);
-}
-
-/* Le volume d'un tube, en trois passes décalées en travers de son fût.
-
-   Ce qui compte pour un cylindre, c'est la part de la lumière perpendiculaire
-   à son axe : un tube éclairé dans l'axe reste uni, un tube éclairé en
-   travers a un bord sombre, un ventre clair et un rebond sur l'arête opposée.
-   D'où trois ombrages différents issus d'une seule lumière — la membrure,
-   horizontale, prend tout ; la diagonale montante, perpendiculaire à la
-   lumière, presque tout ; la descendante, qui file dans son axe, deux fois
-   moins. C'est cette inégalité qui fait lire trois tubes orientés et non un
-   dessin plat.
-
-   Le reflet est large et terne, pas un filet vif : le zinc d'une
-   galvanisation à chaud est spangle et rugueux, donc sa tache spéculaire
-   s'étale et s'éteint. Un acier brossé aurait le filet serré. */
-function round3(d, wd, nx, ny, gain) {
-  const k = Math.abs(nx * LIGHT[0] + ny * LIGHT[1])
-    * (gain === undefined ? 1 : gain);
-  const off = wd * 0.34;
-  const pass = (dx, dy, col, op, shrink) =>
-    '<path d="' + d + '" stroke="' + col + '" stroke-width="'
-    + (wd - shrink).toFixed(2) + '" fill="none" opacity="'
-    + (op * k).toFixed(3) + '" transform="translate(' + (dx * off).toFixed(2)
-    + " " + (dy * off).toFixed(2) + ')"/>';
-  return pass(-nx, -ny, "#000", 0.40, 0)
-    + pass(nx, ny, "#ffffff", 0.30, wd * 0.30)
-    + pass(nx * 1.7, ny * 1.7, "#ffffff", 0.20, wd * 0.56);
-}
-
-function fermeRelief(f, gain) {
-  return round3(f.ch, f.chord, 0, -1, gain)
-    + round3(f.up, f.bar, -0.707, -0.707, gain)
-    + round3(f.dn, f.bar, 0.707, -0.707, gain);
-}
-
-function trussSvg(w, seed) {
-  const H = TRUSS_H;
-  const hi = H - 2 * CHORD;                 /* l'ouverture */
-  /* Un panneau de croix de Saint-André est à peu près carré : sa longueur
-     part de la hauteur de l'ouverture, puis s'ajuste à la portée pour que le
-     compte soit entier. La longueur était figée et le reste coupé aux deux
-     bouts — d'où des X qui finissaient dans le vide. */
-  const n = Math.max(1, Math.round(w / hi));
-  const near = ferme(w, 1, 1, n);
-  const far = ferme(w, FAR_S, FAR_S, n + 1);
-  const u = "t" + seed;
-  const full = (fill, cls, filt) =>
-    '<rect ' + (cls ? 'class="' + cls + '" ' : "")
-    + 'width="' + w + '" height="' + H + '"'
-    + (fill ? ' fill="' + fill + '"' : "")
-    + (filt ? ' filter="url(#' + filt + u + ')"' : "") + "/>";
-  const head = (cls) => '<svg class="beam ' + cls + '" width="' + w
-    + '" height="' + H + '" viewBox="0 0 ' + w + " " + H
-    + '" aria-hidden="true" focusable="false">';
-  /* L'ambiance : le haut d'une charpente prend le ciel, le bas est dans son
-     ombre propre. Ce n'est que la toile de fond — le volume des tubes est
-     fait par fermeRelief(). */
-  const amb = (id, a, b) => '<linearGradient id="' + id + u
-    + '" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="0" y2="' + H + '">'
-    + '<stop offset="0%" stop-color="#fff" stop-opacity="' + a + '"/>'
-    + '<stop offset="50%" stop-color="#000" stop-opacity="0"/>'
-    + '<stop offset="100%" stop-color="#000" stop-opacity="' + b + '"/>'
-    + "</linearGradient>";
-
-  /* La ferme du fond, sur sa propre couche : elle est près du panneau, donc
-     son ombre est serrée et franche. Pas de matière — on ne lit pas le grain
-     d'une pièce qui n'est pas au premier plan. Et rognée au puits, l'intérieur
-     du cadre de devant : vu de face on ne l'aperçoit que par là. */
-  const back = head("far") + "<defs>"
-    + '<clipPath id="w' + u + '"><rect x="0" y="' + CHORD + '" width="' + w
-    + '" height="' + hi + '"/></clipPath>'
-    + '<mask id="n' + u + '" maskUnits="userSpaceOnUse" x="0" y="0"'
-    + ' width="' + w + '" height="' + H + '">' + fermeShape(far) + "</mask>"
-    + amb("p", 0.12, 0.14)
-    + "</defs>"
-    + '<g clip-path="url(#w' + u + ')">'
-    + '<g mask="url(#n' + u + ')">'
-    + full("#74747e") + full("url(#p" + u + ")")
-    + "</g>"
-    + '<g mask="url(#n' + u + ')">' + fermeRelief(far, 0.7) + "</g>"
-    + "</g>"
-    + '<path d="' + entretoises(near, far) + '" stroke="#5e5e68"'
-    + ' stroke-width="' + (far.bar * 1.05).toFixed(2) + '" fill="none"/>'
-    + '<path d="' + entretoises(near, far) + '" stroke="#9a9aa4"'
-    + ' stroke-width="' + (far.bar * 0.5).toFixed(2) + '" fill="none"/>'
-    + "</svg>";
-
-  /* La ferme de devant : loin du panneau, donc son ombre est large, molle et
-     pâle. Forme, matière, ombres, dans cet ordre, toutes peintes à travers la
-     même silhouette. */
-  const front = head("near") + "<defs>"
-    + '<mask id="m' + u + '" maskUnits="userSpaceOnUse" x="0" y="0"'
-    + ' width="' + w + '" height="' + H + '">' + fermeShape(near) + "</mask>"
-    /* L'acier : une seule rampe pour toute la charpente. La lumière vient
-       d'en haut, donc la membrure haute est claire et la basse sombre. Un
-       dégradé par pièce aurait rendu les jonctions. */
-    + '<linearGradient id="a' + u + '" gradientUnits="userSpaceOnUse"'
-    + ' x1="0" y1="0" x2="0" y2="' + H + '">'
-    + '<stop offset="0%" stop-color="#dcdce4"/>'
-    + '<stop offset="30%" stop-color="#bcbcc6"/>'
-    + '<stop offset="68%" stop-color="#9696a0"/>'
-    + '<stop offset="100%" stop-color="#6c6c76"/></linearGradient>'
-    + amb("o", 0.16, 0.12)
-    /* La matière, en trois nappes, et c'est le type de bruit qui compte :
-
-       1. Le spangle. La galvanisation à chaud fait cristalliser le zinc en
-          plaques irrégulières de quelques millimètres, visibles à l'œil nu.
-          C'est `type="turbulence"` qu'il faut, pas `fractalNoise` : le premier
-          donne des cellules, le second un nuage lisse. Et la courbe de
-          transfert est raide, pour que les plaques aient un bord.
-       2. Les stries de laminage, serrées dans l'axe de la pièce.
-       3. L'encrassement : très basse fréquence, en produit. Un profilé posé
-          dehors n'a pas la même valeur partout, et c'est cette inégalité-là,
-          plus que le grain, qui enlève l'air neuf. */
-    + trussFilter("s" + u, "turbulence", "0.5", 2, seed, "0 0.15 0.9 1")
-    + trussFilter("d" + u, "fractalNoise", "0.02 0.8", 2, seed + 41, "0.15 0.9")
-    + trussFilter("g" + u, "fractalNoise", "0.045 0.03", 3, seed + 77, "0.35 1")
-    + "</defs>"
-    /* isolation: isolate — sans elle les nappes fusionneraient avec la page et
-       non avec l'acier posé juste en dessous. */
-    + '<g mask="url(#m' + u + ')" style="isolation: isolate">'
-    + full("url(#a" + u + ")")
-    + full(null, "soil", "g") + full(null, "spangle", "s")
-    + full(null, "draw", "d")
-    + full("url(#o" + u + ")")
-    + fermeRelief(near, 1)
-    + "</g></svg>";
-
-  return back + front;
-}
-
-function trussFilter(id, type, fq, oct, seed, table) {
-  return '<filter id="' + id + '" x="0" y="0" width="100%" height="100%"'
-    + ' color-interpolation-filters="sRGB">'
-    + '<feTurbulence type="' + type + '" baseFrequency="' + fq + '"'
-    + ' numOctaves="' + oct + '" seed="' + seed + '" result="n"/>'
-    + '<feColorMatrix in="n" type="saturate" values="0"/>'
-    + '<feComponentTransfer><feFuncA type="table" tableValues="' + table + '"/>'
-    + "</feComponentTransfer></filter>";
-}
-
-/* La poutre ne peut être dessinée qu'une fois sa largeur connue, et elle
-   change avec celle de la fenêtre : d'où le ResizeObserver, qui la redessine
-   au pixel près. Elle est recréée à chaque peinture des boutons, puisque
-   celle-ci vide le groupe. */
-const TRUSS_SEED = { measures: 13, scopes: 31 };
-
-function fitTruss(set) {
-  if (CFG.mode !== "light") { return; }
-  let t = set.querySelector(".truss");
-  if (!t) {
-    t = document.createElement("i");
-    t.className = "truss";
-    set.insertBefore(t, set.firstChild);
-  }
-  const w = Math.round(set.getBoundingClientRect().width);
-  if (w > 0 && w !== t._w) {
-    t._w = w;
-    t.innerHTML = trussSvg(w, TRUSS_SEED[set.id] || 13);
-  }
-}
-
+const MEASURE_SIGN = { trips: "Courses / h", revenue: "Revenus $ / h" };
+const esc = t => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+let OPEN = null;
 let timer = null;
 
-function sign(label, active, i, n, onclick) {
-  const b = document.createElement("nyc-sign");
-  b.className = "sign" + (active ? " on" : "");
-  b.dataset.lane = String(laneAngle(active));
-  /* Une graine par plaque et par groupe : deux plaques au même grain se
-     voient tout de suite, surtout côte à côte. */
-  b.dataset.seed = String(i * 7 + n * 31);
-  b.setAttribute("aria-pressed", active ? "true" : "false");
-  /* connectedCallback construit la racine fantôme, et il ne tourne qu'une
-     fois l'élément dans le document. Le mot est donc posé après insertion,
-     par le compte rendu du label, et pas ici. */
-  b._label = label;
-  b.onclick = onclick;
-  return b;
+/* Un panneau et sa liste. `items` est une liste de [valeur, mot]. */
+function signHtml(key, items, value) {
+  const word = (items.find(it => it[0] === value) || items[0])[1];
+  const open = OPEN === key;
+  return '<button class="sign" aria-haspopup="listbox" aria-expanded="' + open
+    + '" aria-label="' + esc(word) + '"><span class="face"><span class="word">'
+    + esc(word) + '</span><svg class="arrow" viewBox="0 0 24 24"'
+    + ' aria-hidden="true"><path d="' + ARROW_D + '"/></svg></span></button>'
+    + '<div class="menu" role="listbox"' + (open ? "" : " hidden") + ">"
+    + items.map((it, i) => '<button role="option" data-i="' + i
+      + '" aria-selected="' + (it[0] === value) + '"><span>' + esc(it[1])
+      + "</span>" + (it[0] === value ? '<svg viewBox="0 0 24 24"><path d="'
+      + ARROW_D + '"/></svg>' : "") + "</button>").join("")
+    + "</div>";
 }
 
-function paintButtons() {
-  const sc = document.getElementById("scopes");
-  sc.innerHTML = "";
-  const scopes = Object.keys(META.cycles);
-  scopes.forEach((k, i) => {
-    const el = sign(META.cycles[k].label, S.scope === k, i, scopes.length,
-                    () => {
-      S.scope = k; S.step = 0; S.at = Date.now(); publish();
-    });
-    sc.appendChild(el);
-    el.label = el._label;
+function mount(id, key, items, value, choose) {
+  const box = document.getElementById(id);
+  box.innerHTML = signHtml(key, items, value);
+  box.querySelector(".sign").onclick = e => {
+    e.stopPropagation();
+    OPEN = OPEN === key ? null : key;
+    paint();
+  };
+  box.querySelectorAll(".menu button").forEach(b => b.onclick = e => {
+    e.stopPropagation();
+    OPEN = null;
+    choose(items[+b.dataset.i][0]);
+    paint();
   });
-  const me = document.getElementById("measures");
-  me.innerHTML = "";
-  const order = measuresInOrder();
-  order.forEach((m, i) => {
-    const el = sign(MEASURE_LABEL[m], S.measure === m, i, order.length,
-                    () => {
-      S.measure = m; publish();
-    });
-    me.appendChild(el);
-    el.label = el._label;
-  });
-  /* Le pas courant est écrit en clair : le ruban le montre aussi, mais le
-     lire ici évite de chercher quelle barre porte l'accent.
-     Le nom entier et non l'abrégé — « 18h », « Mardi 18h », « Juillet 18h ».
-     Depuis que la semaine et l'année portent l'heure, l'abrégé du ruban ne
-     dit plus que l'heure sur vingt-trois pas sur vingt-quatre : il faut le
-     nom du jour ou du mois ici, sans quoi on ne sait plus où l'on est. */
-  document.getElementById("now").textContent =
-    META.cycles[S.scope].labels[S.step];
-  document.getElementById("play").textContent = S.playing ? "❚❚" : "▶";
-  /* Vider un groupe emporte sa poutre : on la repose après les plaques, et
-     elle se mesure elle-même. */
-  fitTruss(me);
-  fitTruss(sc);
 }
+
+/* L'iframe a la hauteur de la ligne fermée. Une liste ouverte l'agrandit
+   par-dessus le ruban, sans pousser la page : la case qui la porte garde
+   sa hauteur, l'iframe déborde. */
+function fitFrame() {
+  const f = window.frameElement;
+  if (!f) { return; }
+  const menu = document.querySelector(".menu:not([hidden])");
+  /* offsetHeight et non le rectangle : la liste s'ouvre en s'étirant, et le
+     rectangle mesuré au départ de l'animation la coupait en bas. */
+  const h = menu ? Math.ceil(menu.parentElement.getBoundingClientRect().bottom)
+                   + 8 + menu.offsetHeight + 24
+                 : __H__;
+  const box = f.parentElement;
+  if (box) {
+    box.style.height = "__H__px";
+    box.style.overflow = "visible";
+    box.style.position = "relative";
+    box.style.zIndex = menu ? "50" : "";
+  }
+  f.style.height = h + "px";
+  f.style.position = "relative";
+}
+
+function paint() {
+  const zones = [[null, "Toutes"]].concat(META.areas.map(a => [a, a]));
+  mount("zone", "zone", zones, ZONE, z => setZone(z));
+  const ms = META.measures.map(m => [m, MEASURE_SIGN[m] || m]);
+  mount("measure", "measure", ms, S.measure, m => {
+    S.measure = m;
+    publish();
+  });
+  document.getElementById("play").textContent = S.playing ? "❚❚" : "▶";
+  fitFrame();
+}
+
+function onZone() { paint(); }
 
 function publish() {
   channel.postMessage({ type: "state", state: S });
-  paintButtons();
+  paint();
   schedule();
 }
 
-/* Un minuteur plutôt qu'une boucle d'animation : ce composant ne dessine
-   rien en continu, il ne fait qu'avancer le pas. Les autres interpolent. */
+/* Le maître de l'horloge : il ne dessine rien en continu, il ne fait
+   qu'avancer le pas. Les autres interpolent. */
 function schedule() {
   clearTimeout(timer);
   if (!S.playing) { return; }
@@ -1922,37 +1244,28 @@ function schedule() {
 }
 
 function boot() {
-  S.scope = CFG.scope; S.measure = CFG.measure;
-  const p = document.getElementById("play");
-  p.onclick = () => {
+  S.scope = "hour"; S.measure = CFG.measure;
+  S.playing = false;
+  document.getElementById("play").onclick = () => {
     S.playing = !S.playing;
     S.at = Date.now();
     publish();
   };
+  document.addEventListener("click", () => {
+    if (OPEN) { OPEN = null; paint(); }
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && OPEN) { OPEN = null; paint(); }
+  });
   publish();
-  /* La poutre se dessine en pixels mesurés, donc elle doit être redessinée
-     quand la largeur change. Un observateur par groupe plutôt que
-     l'évènement `resize` de la fenêtre : au premier passage l'iframe peut
-     n'avoir aucune dimension, et l'observateur part dès qu'une largeur
-     réelle existe. La poutre est en position absolue, donc la poser ne
-     change pas la taille du groupe et l'observateur ne se rappelle pas
-     lui-même. */
-  if (window.ResizeObserver) {
-    const o = new ResizeObserver(es => { es.forEach(e => fitTruss(e.target)); });
-    o.observe(document.getElementById("measures"));
-    o.observe(document.getElementById("scopes"));
-  }
 }
 
-/* Le maître de l'horloge répond aux arrivants, et aux demandes de saut. */
 channel.addEventListener("message", e => {
   if (!e.data || !META) { return; }
   if (e.data.type === "hello") { publish(); }
   if (e.data.type === "seek") {
     const n = stepsOf(S.scope);
     S.step = ((e.data.step % n) + n) % n;
-    /* L'horloge repart du pas demandé sans s'arrêter : un saut est un
-       déplacement, pas une pause. Le bouton ❚❚ reste là pour s'arrêter. */
     S.at = Date.now();
     publish();
   }
@@ -2427,9 +1740,14 @@ function tone(t) {
 
 /* Les séries de la ville, calculées par nyc_live._city() : une part se prend
    sur la somme des courses, jamais sur la moyenne des parts de zones. */
-function cityS(key) { return META.city[S.scope][key]; }
+/* Les cadrans ne suivent plus l'horloge : ils montrent la période entière,
+   le pas ALL. Les bornes des arcs restent celles des vingt-quatre heures de
+   la journée type, quel que soit le bouton de cycle allumé. */
+const ALL = -1;
+function cityS(key) { return cityOf().hour[key]; }
 
 function atStep(key, step) {
+  if (step === ALL) { return cityOf().all[key][0]; }
   const v = cityS(key), n = v.length;
   return v[((step % n) + n) % n];
 }
@@ -3628,7 +2946,7 @@ function diGrad(hi) {
    comparaison : l'aiguille dit la vitesse, le repère dit où elle tombe. */
 const RANGE = {};
 function cycleRange(key) {
-  const ck = S.scope + "/" + key;
+  const ck = key;
   if (!RANGE[ck]) {
     const v = cellSeries(key);
     let sum = 0;
@@ -3906,9 +3224,9 @@ function cellLabel(key) {
    qu'avec le cycle, les deux cases lisant META.city et non le binaire. */
 const SPARK = {};
 function cellSeries(key) {
-  const ck = S.scope + "/" + key;
+  const ck = key;
   if (!SPARK[ck]) {
-    const n = stepsOf(S.scope);
+    const n = stepsOf("hour");
     const out = new Array(n);
     for (let i = 0; i < n; i++) { out[i] = cellValue(key, i); }
     SPARK[ck] = out;
@@ -4026,6 +3344,14 @@ const PAINT = {
   dist: setNav,
 };
 
+/* Un autre quartier : les séries et les bornes des arcs sont les siennes. */
+function onZone() {
+  for (const k in SPARK) { delete SPARK[k]; }
+  for (const k in RANGE) { delete RANGE[k]; }
+  onState();
+}
+const onHoverZone = onZone;
+
 function onState() {
   /* Les arcs de la jante suivent la même durée que les compteurs. */
   document.documentElement.style.setProperty("--arc", rollMs() + "ms");
@@ -4033,7 +3359,7 @@ function onState() {
     const cell = document.getElementById("c-" + key);
     const delay = rank * stagger();
     setCell(cell.querySelector(".k-lab"), cellLabel(key));
-    PAINT[key](cell, S.step, delay);
+    PAINT[key](cell, ALL, delay);
   });
 }
 </script>
@@ -4466,8 +3792,11 @@ function rgb(hex) {
    posée sur le tableau de bord, c'est le tableau de bord qui se soulève. */
 const SCENE_BG = rgb(C.bg);
 const GROUND_A = 46 / 255;
-const LIFT = NIGHT ? [152, 148, 174] : [198, 195, 210];
-const LIFT_K = NIGHT ? [0.52, 0.34] : [0.26, 0.30];
+/* Le jour, la terre est une ardoise et l'eau garde le clair de la page : le
+   jaune des flux se lit par contraste, comme la nuit. */
+const LAND = [156, 156, 175];
+const LIFT = NIGHT ? [152, 148, 174] : [134, 132, 152];
+const LIFT_K = NIGHT ? [0.52, 0.34] : [0.88, -0.30];
 
 /* Les deux dessins sont faits dans un canvas, pas chargés : une image
    venue d'ailleurs aurait demandé un hôte.
@@ -4824,7 +4153,14 @@ function bandOf(s) { return BAND[s]; }
    Queens, mais c'est leur clarté qui dit lequel est près. */
 function groundOf(s) {
   const t = TINT[s] || [60, 60, 60];
-  return [t[0], t[1], t[2], 30];
+  /* Le quartier choisi passe en surbrillance, et celui qu'on survole, sur
+     la carte ou le Sankey, un peu plus fort. */
+  const on = ZONE && CITY.order[s] === ZONE;
+  const over = HOVERZ && CITY.order[s] === HOVERZ;
+  if (NIGHT) { return [t[0], t[1], t[2], over ? 130 : on ? 95 : 30]; }
+  /* Le jour, la surbrillance fonce : éclaircir éteindrait les flux. */
+  const k = over ? 0.62 : on ? 0.78 : 1;
+  return LAND.map((v, i) => Math.round((v * 0.75 + t[i] * 0.25) * k)).concat([255]);
 }
 
 /* Une voie d'itinéraire : le segment droit entre les deux nœuds.
@@ -4966,38 +4302,99 @@ function refresh(force) {
 
    Sortir de la ville ne remet rien à zéro — la carte garde le dernier
    secteur touché, ce qui est ce qu'on veut en lâchant la souris. */
+let HOVERED = null;
 function setFocus(s) {
+  /* Le survol d'un secteur ne change plus la carte : il fait battre le
+     clignotant du Sankey, par le canal commun. */
+  const zone = s >= 0 ? secNames()[s] || null : null;
+  if (zone !== HOVERED) {
+    HOVERED = zone;
+    /* Le canal ne renvoie pas à son émetteur : la carte s'allume elle-même. */
+    HOVERZ = zone;
+    channel.postMessage({ type: "hover", zone });
+    onHoverZone();
+  }
   return;   // le survol de secteur est retiré : la carte montre toute la ville
   if (!(s >= 0) || s === FOCUS || !canFocus(s)) { return; }
   FOCUS = s;
   build();
 }
 
-/* La clé de la carte, posée dans la bande du bas.
+/* La légende, dans le coin de la carte : un symbole et son nom. Elle est
+   posée sur la couleur de la terre, pour que le jaune des flux y soit
+   exactement celui de la carte. */
+/* Une étiquette en pastille : fond ardoise à 80 %, coins arrondis, lettres
+   blanches. deck.gl 8.9 ne sait pas arrondir le fond d'un TextLayer : la
+   pastille est donc dessinée dans un canvas, avec la fonte de la page, et
+   posée comme une icône. */
+/* Le style des noms, à la manière des fonds de carte : petites capitales
+   espacées, encre ardoise adoucie, et un halo fin de la couleur de la terre
+   qui détache la lettre sans dessiner de contour. */
+function nameStyle(px, weight, alpha) {
+  return {
+    getSize: px, sizeUnits: "pixels",
+    fontFamily: "Archivo, Helvetica Neue, Arial, sans-serif", fontWeight: weight,
+    fontSettings: { sdf: true, fontSize: 64, buffer: 10 },
+    outlineWidth: 1.6,
+    outlineColor: NIGHT ? [26, 24, 28, 190] : [176, 176, 194, 200],
+    getColor: NIGHT ? [226, 222, 238, alpha] : [46, 42, 66, alpha],
+    parameters: { depthTest: false },
+  };
+}
+// Le jour, le bleu-vert des aéroports foncé : LGA se perdait sur la terre.
+const AIR_DAY = [24, 96, 110];
+const PILLS = {};
+function pill(text, px, weight) {
+  const key = text + "|" + px + "|" + weight;
+  if (PILLS[key]) { return PILLS[key]; }
+  const S = 3, padX = px * 0.5, padY = px * 0.28;
+  const font = weight + " " + px * S + "px Archivo, 'Helvetica Neue', Arial, sans-serif";
+  const cv = document.createElement("canvas"), g = cv.getContext("2d");
+  g.font = font;
+  const w = Math.ceil(g.measureText(text).width / S + 2 * padX), h = Math.ceil(px + 2 * padY);
+  cv.width = w * S; cv.height = h * S;
+  g.font = font;
+  g.fillStyle = NIGHT ? "rgba(62,58,78,0.7)" : "rgba(70,66,92,0.7)";
+  g.beginPath(); g.roundRect(0, 0, w * S, h * S, Math.min(h * S / 2, 5 * S)); g.fill();
+  g.fillStyle = "#ffffff"; g.textBaseline = "middle"; g.textAlign = "center";
+  g.fillText(text, w * S / 2, h * S / 2 + S * 0.5);
+  return (PILLS[key] = { id: key, url: cv.toDataURL(), width: w * S, height: h * S,
+                         anchorY: h * S / 2, size: h });
+}
 
-   Elle remplace la légende des couleurs de secteurs, qui serait devenue
-   fausse : le sol ne porte plus la couleur des secteurs, il porte celle du
-   temps. Une légende qui nomme neuf teintes que la carte n'emploie plus
-   est pire que pas de légende.
+/* L'avion sur sa piste : le même dessin dans la légende et sur la carte. */
+function airIcon(c, w) {
+  const col = "rgb(" + c.join(",") + ")";
+  return '<svg width="' + w + '" height="' + Math.round(w * 14 / 16) + '" viewBox="0 0 16 14"'
+    + ' xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><g transform="translate(1 0)'
+    + ' scale(0.5)"><path transform="rotate(60 12 12)" fill="' + col + '" d="M21 16v-2l-8-5'
+    + 'V3.5c0-.83-.67-1.5-1.5-1.5S10 2.67 10 3.5V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1'
+    + 'v-1.5L13 19v-5.5l8 2.5z"/></g><path d="M0 13H16" stroke="' + col + '"'
+    + ' stroke-width="1.4" stroke-linecap="round"/></svg>';
+}
 
-   Une clé de carte se lit en regardant la carte, d'où sa place ici et non
-   sous le titre : à côté du titre, il fallait quitter l'image pour savoir
-   ce qu'on regardait.
-
-   Elle dit trois choses, dans cet ordre : d'où l'on part, ce que les
-   couleurs valent en minutes, et comment changer de départ. */
 function timeKey() {
   const el = document.getElementById("legend");
   if (!el || !CFG.legend) { return; }
-  el.innerHTML =
-    '<span style="font-weight:600">Champ de courants des taxis</span>'
-    + '<span>deux sens côte à côte, on roule à droite · clarté : courses/h qui passent</span>'
-    + '<span><b style="color:#5ea9b5">bleu</b> : aéroports</span>';
-  el.style.color = (CFG.head && CFG.head.dim) || C.dim;
-  /* La hauteur est reprise : la clé du temps tient sur une ligne là où la
-     légende des secteurs en prenait deux, et les pastilles qui se rangent
-     au-dessus d'elle gagnent ces pixels. */
-  LEGH = el.offsetHeight + 8;
+  /* Le flux et ce qu'un trait veut dire, rien de plus : les aéroports sont
+     nommés sur la carte, la période est en bas de la page. */
+  const gold = "rgb(" + F_MID.join(",") + ")";
+  const flow = '<svg class="kf" width="26" height="12" viewBox="0 0 26 12" aria-hidden="true">'
+    + '<defs><linearGradient id="kft" gradientUnits="userSpaceOnUse" x1="0" x2="11">'
+    + '<stop stop-color="' + gold + '" stop-opacity="0"/><stop offset="1" stop-color="'
+    + gold + '"/></linearGradient></defs>'
+    + [[2.5, 0, 1.6], [6, -0.9, 1.9], [9.5, -0.4, 1.4]].map(q =>
+        '<g style="animation-delay:' + q[1] + 's;animation-duration:' + q[2] + 's">'
+        + '<path d="M0 ' + q[0] + 'H11" stroke="url(#kft)" stroke-width="1.4"'
+        + ' stroke-linecap="round"/></g>').join("") + "</svg>";
+  const row = (mark, text) => "<p><u>" + mark + "</u>" + text + "</p>";
+  el.className = "key";
+  el.style.background = NIGHT ? "rgba(28,26,30,0.6)"
+                              : "rgba(" + LAND.join(",") + ",0.6)";
+  el.style.color = NIGHT ? "rgb(170,166,182)" : "rgb(70,66,86)";
+  el.innerHTML = row(flow, "Flux de taxis entre les zones, en moyenne sur une heure");
+  /* Une marge basse au cadrage, sans quoi Harlem sort par le haut. */
+  LEGH = 28;
 }
 
 /* Où se trouve un point à une fraction donnée d'une voie, et dans quel cap.
@@ -5242,13 +4639,19 @@ function staticLayers() {
        sont pas pickable, donc le pointeur traverse la ville et touche la
        zone qui est dessous. */
     onHover: info => setFocus(info && info.object ? info.object.s : -1),
+    /* Un clic choisit le quartier pour tout le dashboard ; un second clic
+       sur le même revient à la ville entière. */
+    onClick: info => {
+      const z = info && info.object ? CITY.order[info.object.s] : null;
+      if (z) { setZone(z === ZONE ? null : z); }
+    },
     getPolygon: d => d.p,
     getFillColor: d => groundOf(d.s),
     /* Le sol est la seule couche dont les données ne changent pas d'un pas
        à l'autre — ce sont les mêmes polygones. deck.gl ne relit donc pas
        ses couleurs tout seul : sans ce déclencheur, l'isochrone restait
        celle du premier pas et du premier secteur de départ. */
-    updateTriggers: { getFillColor: [SIG] },
+    updateTriggers: { getFillColor: [SIG, ZONE, HOVERZ] },
   }));
   /* Le contour du secteur de départ, par-dessus les tours : le sol teinté
      seul se perdait sous les bâtiments de Manhattan, et l'on ne voyait pas
@@ -5327,19 +4730,12 @@ function staticLayers() {
   /* Sans depthTest coupé, les tours mangeaient la première lettre : le texte
      passait derrière une façade plus haute que son altitude. */
   out.push(new deck.TextLayer({
-    id: "zone-text", data: SECTORS,
+    id: "zone-text", data: SECTORS, pickable: false,
     getPosition: a => {
       const p = LABEL_POS[a] || CITY.lonlat[a];
       return [p[0], p[1], ALT + LABEL_LIFT];
     },
-    getText: a => SPACED[a], getSize: 10.5, sizeUnits: "pixels",
-    fontFamily: "Archivo, Helvetica Neue, Arial, sans-serif", fontWeight: 700,
-    fontSettings: { sdf: true, fontSize: 64, buffer: 10 },
-    outlineWidth: 3.4,
-    outlineColor: NIGHT ? [SCENE_BG[0], SCENE_BG[1], SCENE_BG[2], 215]
-                        : [SCENE_BG[0], SCENE_BG[1], SCENE_BG[2], 222],
-    getColor: NIGHT ? [214, 210, 230, 240] : [72, 68, 94, 235],
-    parameters: { depthTest: false },
+    getText: a => SPACED[a], ...nameStyle(9.5, 600, 205),
   }));
   if (AIRPORTS.length) {
     out.push(new deck.ScatterplotLayer({
@@ -5360,6 +4756,78 @@ function staticLayers() {
                         getLineColor: [FOCUS] },
       parameters: { depthTest: false },
     }));
+    /* L'avion sur sa piste, au-dessus du sigle. */
+    out.push(new deck.IconLayer({
+      id: "air-icon", data: AIRPORTS, pickable: false,
+      getPosition: d => [d.lon, d.lat, ALT + LABEL_LIFT],
+      getIcon: d => ({ id: d.code, width: 64, height: 56, anchorY: 28,
+        url: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(
+          airIcon(NIGHT ? d.rgb : AIR_DAY, 64)) }),
+      getSize: 14, sizeUnits: "pixels", getPixelOffset: [0, -13],
+      parameters: { depthTest: false },
+    }));
+    /* Newark et Staten Island reçoivent des courses sans être des secteurs
+       de la carte : sans nom, leurs traits filaient vers une terre muette. */
+    const far = (CITY.order || []).map((n, k) => ({ n, p: CITY.lonlat[k] }))
+      .filter(d => d.p && (d.n === "Staten Island" || d.n === "EWR")
+                   && FARSEEN.includes(d.n));
+    const ewr = far.filter(d => d.n === "EWR" && EWR_AT).map(d => ({ code: "EWR",
+      lon: EWR_AT[0], lat: EWR_AT[1], rgb: AIRPORTS[0].rgb }));
+    const siText = "STATEN ISLAND".split("").join(" ");
+    out.push(new deck.TextLayer({
+      id: "far-text", data: far.filter(d => d.n !== "EWR"), pickable: false,
+      getPosition: () => [SI_AT[0], SI_AT[1], ROAD_Z + 30],
+      getText: () => siText, ...nameStyle(8.5, 600, 190),
+    }));
+    /* Les îles portent le nom de leur zone, en petit et au sol : elles
+       reçoivent des courses, et sans nom on ne savait pas où filaient les
+       traits. */
+    const seen = {};
+    const isles = META.zones.filter(z => /Island|Jamaica Bay|Broad Channel/.test(z.name)
+        && z.borough !== "Staten Island"
+        // Roosevelt et Randalls sont sous les flux de Manhattan : illisibles.
+        && !/Long Island City|Coney Island|Roosevelt|Randalls/.test(z.name))
+      .map(z => ({ n: z.name.replace(/\/.*$/, "").replace("Governor's", "Governors"),
+                   p: [z.lon, z.lat] }))
+      .filter(z => !seen[z.n] && (seen[z.n] = 1));
+    /* Sans course, ces trois-là ne sont pas dans les zones servies ; on les
+       nomme quand même, ce sont les îles qu'on voit au pied de Downtown. */
+    for (const [n, lon, lat] of [["Governors Island", -74.0165, 40.6895],
+                                 ["Liberty Island", -74.0445, 40.6892],
+                                 ["Ellis Island", -74.0396, 40.6990]]) {
+      if (!seen[n]) { seen[n] = 1; isles.push({ n, p: [lon, lat] }); }
+    }
+    out.push(new deck.TextLayer({
+      // Sur une carte basse, ces petits noms se marchaient dessus avec Downtown.
+      // shortcut: les petites îles (Ellis, Liberty, Governors, City Island)
+      // restaient illisibles à 7 px ; seules Staten Island et EWR sont nommées.
+      id: "isle-text", data: [],
+      pickable: false,
+      getPosition: d => [d.p[0], d.p[1], ROAD_Z + 30],
+      getText: d => d.n, ...nameStyle(7, 500, 170),
+      // Posés sur l'eau ou au bord : le halo prend la couleur de la page.
+      outlineColor: NIGHT ? [18, 16, 14, 200] : [247, 245, 242, 220],
+    }));
+    out.push(new deck.IconLayer({
+      id: "far-icon", data: ewr, pickable: false,
+      getPosition: d => [d.lon, d.lat, ROAD_Z + 30],
+      getIcon: d => ({ id: d.code, width: 64, height: 56, anchorY: 28,
+        url: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(
+          airIcon(NIGHT ? d.rgb : AIR_DAY, 64)) }),
+      getSize: 14, sizeUnits: "pixels", getPixelOffset: [0, -13],
+      parameters: { depthTest: false },
+    }));
+    out.push(new deck.TextLayer({
+      id: "far-air", data: ewr, pickable: false,
+      getPosition: d => [d.lon, d.lat, ROAD_Z + 30],
+      getText: d => d.code, getSize: 10.5, sizeUnits: "pixels",
+      fontFamily: "Archivo, Helvetica Neue, Arial, sans-serif", fontWeight: 700,
+      fontSettings: { sdf: true, fontSize: 64, buffer: 10 }, outlineWidth: 0,
+      outlineColor: NIGHT ? [26, 24, 28, 190] : [176, 176, 194, 200],
+      outlineWidth: 1.6,
+      getColor: d => (NIGHT ? d.rgb : AIR_DAY).concat([250]),
+      parameters: { depthTest: false },
+    }));
     out.push(new deck.TextLayer({
       id: "air-text", data: AIRPORTS, pickable: false,
       getPosition: d => [d.lon, d.lat, ALT + LABEL_LIFT],
@@ -5367,9 +4835,9 @@ function staticLayers() {
       fontFamily: "Archivo, Helvetica Neue, Arial, sans-serif",
       fontWeight: 700,
       fontSettings: { sdf: true, fontSize: 64, buffer: 10 },
-      outlineWidth: 3.2,
-      outlineColor: [SCENE_BG[0], SCENE_BG[1], SCENE_BG[2], 222],
-      getColor: d => d.rgb.concat([245]),
+      outlineWidth: 0, outlineColor: NIGHT ? [26, 24, 28, 190] : [176, 176, 194, 200],
+      outlineWidth: 1.6,
+      getColor: d => (NIGHT ? d.rgb : AIR_DAY).concat([250]),
       parameters: { depthTest: false },
     }));
   }
@@ -5416,12 +4884,16 @@ let FPARTS = [], FTICK = 0, DENS = null, FSEC = null, FSECN = [], FSECRGB = [];
 const DOSES = {
   leger: { n: 1800, trail: 7, w: 0.6, a: 0.55 },
   moyen: { n: 3600, trail: 9, w: 0.8, a: 0.8 },
-  doux: { n: 2700, trail: 8, w: 0.7, a: 0.68 },
+  doux: { n: 2700, trail: 8, w: 0.7, a: 0.5 },
   dense: { n: 6500, trail: 12, w: 1.0, a: 1.0 },
 };
+/* Un trait vaut F_PER courses par heure, en moyenne sur la période : le
+   nombre de traits est le total des courses/h affichées divisé par F_PER
+   (buildField). La légende le dit ; ne pas changer l'un sans l'autre. */
+const F_PER = 1;
 let DOSE = "doux", F_N = DOSES.doux.n, F_TRAIL = DOSES.doux.trail;
 function setDose(k) {
-  DOSE = k; F_N = DOSES[k].n; F_TRAIL = DOSES[k].trail;
+  DOSE = k; F_TRAIL = DOSES[k].trail;
   if (!FCUM) { return; }
   while (FPARTS.length > F_N) { FPARTS.pop(); }
   while (FPARTS.length < F_N) { const p = {}; fspawn(p); p.age = Math.random() * p.life; FPARTS.push(p); }
@@ -5430,7 +4902,7 @@ function setDose(k) {
 function buildField() {
   FGW = Math.ceil((FB.e - FB.w) / FD_LON); FGH = Math.ceil((FB.n - FB.s) / FD_LAT);
   const C1 = FGW * FGH, NB = F_BINS;
-  FSECN = secNames();
+  FSECN = secNames(); FODC = null;
   const NS = FSECN.length, sidx = {};
   FSECN.forEach((n, k) => { sidx[n] = k; });
   FSECRGB = FSECN.map(n => rgb((META.areaColors || {})[n] || C.dim));
@@ -5449,7 +4921,8 @@ function buildField() {
       const lon = a[0] + (b[0] - a[0]) * k / n, lat = a[1] + (b[1] - a[1]) * k / n;
       const i = Math.floor((lon - FB.w) / FD_LON), j = Math.floor((lat - FB.s) / FD_LAT);
       if (i >= 0 && j >= 0 && i < FGW && j < FGH) {
-        const q = j * FGW + i, w = v * L / (n + 1);
+        // Chaque trajet pèse ses courses/h, réparties le long du trait, pas sa longueur.
+        const q = j * FGW + i, w = v / (n + 1);
         vx[bin][q] += ux * w; vy[bin][q] += uy * w; m[bin][q] += w;
         if (sk !== undefined) { FSEC[(q * NB + bin) * NS + sk] += w; }
       }
@@ -5482,10 +4955,11 @@ function buildField() {
   // Naissances au prorata du volume de chaque couple case × cap.
   FCUM = new Float32Array(C1 * NB); FACC = 0;
   for (let q = 0; q < C1; q++) {
-    // Puissance 0,85 et non racine : les caps minoritaires naissaient trop souvent et
-    // la carte se hérissait de traits dans tous les sens.
-    for (let b = 0; b < NB; b++) { FACC += Math.pow(m[b][q], 0.85); FCUM[q * NB + b] = FACC; }
+    // Naissances proportionnelles aux courses : sans écrasement, un trait vaut
+    // partout le même nombre de courses.
+    for (let b = 0; b < NB; b++) { FACC += m[b][q]; FCUM[q * NB + b] = FACC; }
   }
+  F_N = Math.max(1, Math.round(DIR.reduce((t, f) => t + f[2], 0) / F_PER));
   for (let k = 0; k < F_N; k++) { const p = {}; fspawn(p); p.age = Math.random() * p.life; FPARTS.push(p); }
 
   let dmax = 0; for (const x of dg) { if (x > dmax) { dmax = x; } }
@@ -5503,38 +4977,60 @@ function buildField() {
   DENS = cv;
 }
 
+/* Un trait est une course : il part de sa zone de départ, file en ligne
+   droite et s'éteint à sa zone d'arrivée. La course est tirée au prorata de
+   ses courses/h ; le champ ne sert plus qu'à l'éclat et à la couleur. */
+let FODC = null, FODT = 0;
+const F_STEP = 0.0009;                      // degrés de latitude par image
 function fspawn(p) {
-  const r = Math.random() * FACC;
-  let lo = 0, hi = FCUM.length - 1;
-  while (lo < hi) { const mid = (lo + hi) >> 1; if (FCUM[mid] < r) { lo = mid + 1; } else { hi = mid; } }
-  const q = Math.floor(lo / F_BINS);
-  p.b = lo % F_BINS;
-  p.x = FB.w + (q % FGW + Math.random()) * FD_LON;
-  p.y = FB.s + (Math.floor(q / FGW) + Math.random()) * FD_LAT;
-  p.trail = []; p.age = 0; p.life = 50 + Math.random() * 90; p.t = 0; p.c = null;
+  if (!FODC) {
+    FODC = new Float32Array(DIR.length); FODT = 0;
+    DIR.forEach((f, k) => { FODT += f[2]; FODC[k] = FODT; });
+  }
+  const r = Math.random() * FODT;
+  let lo = 0, hi = FODC.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (FODC[mid] < r) { lo = mid + 1; } else { hi = mid; } }
+  const f = DIR[lo], a = ZC[f[0]], b = ZC[f[1]];
+  // Un peu de jeu autour des centres : sans lui, toutes les courses d'une
+  // zone partiraient du même point.
+  const jit = () => (Math.random() - 0.5) * 0.004;
+  p.x0 = a[0] + jit() * FD_LON / FD_LAT; p.y0 = a[1] + jit();
+  const ex = b[0] + jit() * FD_LON / FD_LAT, ey = b[1] + jit();
+  const dx = (ex - p.x0) / FD_LON * FD_LAT, dy = ey - p.y0, L = Math.hypot(dx, dy) || 1e-6;
+  p.ux = dx / L; p.uy = dy / L;
+  p.b = ((Math.round(Math.atan2(p.uy, p.ux) / (2 * Math.PI / F_BINS)) % F_BINS) + F_BINS) % F_BINS;
+  p.trail = []; p.age = 0; p.life = Math.max(4, L / F_STEP); p.t = 0; p.c = null;
 }
 
 function fadvance() {
   const NS = FSECN.length;
   for (const p of FPARTS) {
-    const i = Math.floor((p.x - FB.w) / FD_LON), j = Math.floor((p.y - FB.s) / FD_LAT);
-    if (i < 0 || j < 0 || i >= FGW || j >= FGH || p.age > p.life) { fspawn(p); continue; }
-    const q = j * FGW + i, b = p.b, m = FM[b][q], sx = FVX[b][q], sy = FVY[b][q], L = Math.hypot(sx, sy);
-    if (m <= FMAX * 1e-5 || L <= 0) { fspawn(p); continue; }
-    const ux = sx / L, uy = sy / L, step = FD_LAT * (0.15 + 0.3 * (L / m));
-    p.x += ux * step * FD_LON / FD_LAT; p.y += uy * step;
+    if (p.age > p.life) { fspawn(p); }
+    const d = p.age * F_STEP;
+    const x = p.x0 + p.ux * d * FD_LON / FD_LAT, y = p.y0 + p.uy * d;
     // Tracé décalé à droite du sens de marche : les deux sens côte à côte.
-    p.trail.push([p.x + uy * F_LANE * FD_LON / FD_LAT, p.y - ux * F_LANE, ROAD_Z + 8]);
+    p.trail.push([x + p.uy * F_LANE * FD_LON / FD_LAT, y - p.ux * F_LANE, ROAD_Z + 8]);
     if (p.trail.length > F_TRAIL) { p.trail.shift(); }
-    p.t = Math.log(1 + m) / Math.log(1 + FMAX);
-    let best = -1, bv = 0;
-    for (let k = 0; k < NS; k++) { const w = FSEC[(q * F_BINS + b) * NS + k]; if (w > bv) { bv = w; best = k; } }
-    p.c = best >= 0 ? FSECRGB[best] : [150, 150, 150];
+    const i = Math.floor((x - FB.w) / FD_LON), j = Math.floor((y - FB.s) / FD_LAT);
+    if (i >= 0 && j >= 0 && i < FGW && j < FGH) {
+      const q = j * FGW + i, m = FM[p.b][q];
+      p.t = Math.log(1 + m) / Math.log(1 + FMAX);
+      let best = -1, bv = 0;
+      for (let k = 0; k < NS; k++) { const w = FSEC[(q * F_BINS + p.b) * NS + k]; if (w > bv) { bv = w; best = k; } }
+      p.c = best >= 0 ? FSECRGB[best] : [150, 150, 150];
+    }
     p.age++;
   }
 }
 
-const F_LOW = [110, 80, 20], F_MID = [247, 181, 0], F_HIGH = [255, 246, 216];
+/* Le jour, un jaune adouci : le jaune taxi plein criait sur la page claire. */
+/* Plus de courses = plus de contraste avec le fond : la nuit l'ambre
+   s'éclaircit, le jour il fonce vers l'ocre. Un seul sens par thème. */
+const F_LOW = NIGHT ? [118, 78, 22] : [236, 206, 120];
+const F_MID = NIGHT ? [236, 158, 24] : [212, 158, 16];
+const F_HIGH = NIGHT ? [255, 214, 140] : [140, 92, 0];
+/* Sans l'addition des lumières de la nuit, le trait de jour est plus opaque. */
+const F_ALPHA = NIGHT ? 1 : 1.4;
 function fAmber(t) {
   const [a, b, u] = t < 0.6 ? [F_LOW, F_MID, t / 0.6] : [F_MID, F_HIGH, (t - 0.6) / 0.4];
   return a.map((x, k) => Math.round(x + (b[k] - x) * u));
@@ -5567,16 +5063,17 @@ function flowLayer() {
     data: FPARTS.filter(p => p.trail.length > 1),
     getPath: p => p.trail,
     getTimestamps: p => p.trail.map((_, k) => CT - (p.trail.length - 1 - k)),
-    getColor: p => fAmber(p.t).concat([Math.round(255 * DOSES[DOSE].a * (0.35 + 0.65 * p.t))]),
-    getWidth: p => DOSES[DOSE].w * (1 + 1.6 * p.t), widthUnits: "pixels", widthMinPixels: 0.8,
+    /* Un trait naît et s'éteint en fondu, à sa zone de départ et d'arrivée. */
+    getColor: p => fAmber(p.t).concat([Math.round(255 * F_ALPHA * DOSES[DOSE].a * (NIGHT ? 1 : 1.7) * (0.35 + 0.65 * p.t)
+      * Math.min(1, p.age / 8, (p.life - p.age) / 20))]),
+    getWidth: p => DOSES[DOSE].w * (NIGHT ? 1 : 1.3) * (1 + 1.6 * p.t), widthUnits: "pixels", widthMinPixels: 0.8,
     capRounded: true, jointRounded: true, fadeTrail: true,
     trailLength: F_TRAIL, currentTime: CT,
     updateTriggers: { getPath: FTICK, getTimestamps: FTICK, getColor: [FTICK, DOSE], getWidth: [FTICK, DOSE] },
     /* Mélange additif pour l'ambre seulement : en couleurs de quartier, il
        blanchissait tout Manhattan et la teinte disparaissait. */
-    parameters: NIGHT && FLOWMODE !== "cap"
-      ? { depthTest: false, blend: true, blendFunc: [0x0302, 1, 1, 1], blendEquation: 0x8006 }
-      : { depthTest: false },
+    // Pas de mélange additif : il empilait Manhattan jusqu'au blanc pur.
+    parameters: { depthTest: false },
   }));
   return out;
 }
@@ -5591,13 +5088,15 @@ function flowKey() {
 const LABEL_LIFT = 3200;
 function labelLeaders() {
   const pts = SECTORS.map(a => LABEL_POS[a] || CITY.lonlat[a])
-    .concat(AIRPORTS.map(d => [d.lon, d.lat, d.rgb]));
+    .concat(AIRPORTS.map(d => [d.lon, d.lat, d.rgb]))
+;
   return new deck.LineLayer({
     id: "label-leaders", data: pts, pickable: false,
     getSourcePosition: p => [p[0], p[1], ROAD_Z],
     getTargetPosition: p => [p[0], p[1], ALT + LABEL_LIFT - 120],
     /* Gris pour les quartiers, bleu de l'aéroport pour LGA et JFK. */
-    getColor: p => p[2] ? p[2].concat([220]) : (NIGHT ? [165, 160, 152, 200] : [120, 116, 110, 170]),
+    getColor: p => p[2] ? p[2].concat([220])
+      : NIGHT ? [165, 160, 152, 200] : [44, 40, 62, 150],
     getWidth: 1, widthUnits: "pixels",
     parameters: { depthTest: false },
   });
@@ -5605,7 +5104,7 @@ function labelLeaders() {
 function layers() {
   /* Plus de taxi qui roule : les chevrons et la voiture laissent la place
      à la masse fixe de toutes les courses. */
-  const drop = ['dests', 'focus-halo', 'focus', 'focus-edge', 'air-ring'], names = ['zone-text', 'air-text'];
+  const drop = ['dests', 'focus-halo', 'focus', 'focus-edge', 'air-ring'],  names = ['zone-text', 'air-icon', 'air-text', 'far-text', 'far-icon', 'far-air', 'isle-text'];
   const out = STATIC.filter(l => !drop.includes(l.id) && !names.includes(l.id));
   if (OD.length) { out.push(...flowLayer()); }
   /* Les noms montent au-dessus des courants, reliés au sol par un trait
@@ -5622,6 +5121,8 @@ function layers() {
    la pointe du Queens tirait l'emprise si loin que Manhattan tombait à
    quelques pixels. */
 function fitted() {
+  /* La légende d'abord : sa hauteur décide de celle de la carte. */
+  timeKey();
   const el = document.getElementById("city");
   const W = el.clientWidth || 600;
   let w = 180, s = 90, e = -180, n = -90;
@@ -5667,6 +5168,58 @@ function fitted() {
     if (x1 - x0 < W - 2 * M && y1 - y0 < bot - top) { break; }
     VIEWSTATE.zoom -= 0.04;
   }
+  /* Le cadrage ci-dessus garde tous les nœuds dans le cadre, JFK compris,
+     et laissait la ville petite. On serre d'un cran : les aéroports peuvent
+     toucher le bord, Manhattan gagne en taille. */
+  VIEWSTATE.zoom += 0.8;
+  /* Et on recentre vers Midtown, où passent la plupart des courants. */
+  const mid = CITY.lonlat[CITY.order.indexOf("Midtown")];
+  if (mid) {
+    VIEWSTATE.longitude += (mid[0] - VIEWSTATE.longitude) * 0.45;
+    VIEWSTATE.latitude += (mid[1] - VIEWSTATE.latitude) * 0.45;
+  }
+  /* Les aéroports et les trois secteurs de Manhattan doivent rester dans le
+     cadre : on recule d'un cran tant que l'un d'eux en sort. */
+  const keep = AIRNODE.map(d => d.lonlat).concat(["Downtown", "Midtown", "Uptown", "Harlem & North"]
+    .map(n => CITY.lonlat[CITY.order.indexOf(n)]).filter(Boolean));
+  for (let k = 0; k < 40; k++) {
+    const vp = new deck.WebMercatorViewport({ ...VIEWSTATE, width: W, height: H });
+    // Le sol et l'étiquette levée : c'est le nom qui doit tenir sous le titre.
+    const q = keep.map(c => vp.project([c[0], c[1], ROAD_Z]))
+      .concat(keep.map(c => vp.project([c[0], c[1], ALT + LABEL_LIFT])));
+    const xs = q.map(v => v[0]), ys = q.map(v => v[1]);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs);
+    const y0 = Math.min(...ys), y1 = Math.max(...ys);
+    // Recentré sur ces repères, entre le titre et la légende.
+    // Serré : JFK près du bas, Manhattan près du haut.
+    const t = HEAD + 16, b = H - LEGH + 6;
+    const c = vp.unproject([(x0 + x1) / 2, (y0 + y1) / 2 - (t + b) / 2 + H / 2]);
+    VIEWSTATE.longitude = c[0]; VIEWSTATE.latitude = c[1];
+    if (x1 - x0 < W - 2 * M && y1 - y0 < b - t) { break; }
+    VIEWSTATE.zoom -= 0.02;
+  }
+  /* Newark et Staten Island ne sont nommés que si leur nom tient dans le
+     cadre : coupé au bord, il faisait une erreur. */
+  { const vp = new deck.WebMercatorViewport({ ...VIEWSTATE, width: W, height: H });
+    FARSEEN = (CITY.order || []).filter((n, k) => {
+      const c = n === "Staten Island" ? [-74.072, 40.632] : CITY.lonlat[k];
+      const q = c && vp.project([c[0], c[1], ROAD_Z]);
+      // Proche du cadre suffit : le nom est ramené dedans plus bas.
+      const ok = q && q[0] > -60 && q[0] < W + 60 && q[1] > HEAD - 40 && q[1] < H + 40;
+      /* Staten Island : le nom se pose sur la partie visible de l'île, à
+         soixante pixels de sa rive est, sans sortir du cadre. */
+      if (ok && n === "Staten Island") {
+        SI_AT = vp.unproject([Math.max(55, q[0] - 60),
+                              Math.min(H - LEGH - 14, Math.max(HEAD + 20, q[1] + 14))],
+                             { targetZ: ROAD_Z });
+      }
+      if (ok && n === "EWR") {
+        EWR_AT = vp.unproject([Math.min(W - 30, Math.max(30, q[0])),
+                               Math.min(H - LEGH - 14, Math.max(HEAD + 24, q[1]))],
+                              { targetZ: ROAD_Z });
+      }
+      return ok;
+    }); }
   return VIEWSTATE;
 }
 
@@ -5694,7 +5247,8 @@ async function boot() {
      orienté. Un gros flux a des points plus gros et plus nombreux ; le
      temps du parcours suit la durée médiane comptée du trajet, donc un
      point lent est un trajet long. */
-  DIR = OD.filter(f => f[0] !== f[1] && ZC[f[0]] && ZC[f[1]]);
+  DIR = OD.filter(f => f[0] !== f[1] && ZC[f[0]] && ZC[f[1]]
+                       && (!ZONE || ZC[f[0]][2] === ZONE));
   DMAX = Math.max(...DIR.map(f => f[2]));
   /* Chaque course devient une comète : une tête nette et une traîne qui
      s'efface, dessinées par le GPU (TripsLayer). Le nombre de comètes par
@@ -5786,6 +5340,19 @@ async function boot() {
 }
 
 function onState() { if (CITY) { build(); } }
+/* Un autre quartier : le sol se rallume, et les courants ne gardent que les
+   courses qui partent de lui. */
+function onZone() {
+  if (!CITY) { return; }
+  DIR = OD.filter(f => f[0] !== f[1] && ZC[f[0]] && ZC[f[1]]
+                       && (!ZONE || ZC[f[0]][2] === ZONE));
+  FPARTS = [];
+  /* Un quartier sans liaison laisse la carte sans courants plutôt que de
+     tirer des particules dans un champ vide. */
+  if (DIR.length) { buildField(); }
+  STATIC = staticLayers();
+}
+function onHoverZone() { if (CITY) { STATIC = staticLayers(); } }
 
 function frame(now) {
   if (deckgl && ROUTES.length) {
@@ -5812,23 +5379,10 @@ _PROFILE = r"""
 <script>
 const cv = document.getElementById("cv");
 const ctx = cv.getContext("2d");
-/* Le ruban montre une fenêtre glissante autour du pas courant. Le passé file
-   vers la gauche, l'à-venir arrive par la droite ; le présent reste sur une
-   ligne fixe, légèrement à gauche du centre pour laisser voir ce qui vient. */
-/* Le présent reste sur une ligne fixe, légèrement à gauche du centre pour
-   laisser voir ce qui vient. */
-const NOW_X = 0.42;
-
-/* La fenêtre s'accorde à la longueur du cycle. Seize cases pour sept jours
-   feraient défiler la semaine deux fois et demie dans le cadre, et les
-   libellés se chevaucheraient ; quelques cases de plus que le cycle suffisent
-   à montrer que le ruban boucle. */
-function window_() {
-  const n = stepsOf(S.scope);
-  const span = Math.min(16, n + 4);
-  const behind = Math.round(NOW_X * span);
-  return { span: span, behind: behind, ahead: span - behind };
-}
+/* Le ruban est figé : les vingt-quatre heures de la journée type, côte à
+   côte sur toute la largeur, sans fenêtre ni défilement. Il ne suit plus le
+   bouton de cycle, seulement celui de la mesure. */
+const N = 24;
 
 function size() {
   const r = window.devicePixelRatio || 1;
@@ -5836,38 +5390,42 @@ function size() {
   cv.height = cv.clientHeight * r;
   ctx.setTransform(r, 0, 0, r, 0, 0);
 }
-window.addEventListener("resize", size);
-
-/* Quel pas se trouve sous une abscisse. C'est l'inverse exact du placement
-   de `draw` : x = (NOW_X * span + k - t) * pitch, donc k s'en déduit. Les
-   deux formules doivent rester d'accord — si l'une bouge, l'autre suit. */
-function stepAt(px) {
-  const { span } = window_();
-  const pitch = cv.clientWidth / span;
-  const n = stepsOf(S.scope);
-  const k = Math.round(px / pitch - NOW_X * span + phase());
-  return ((S.step + k) % n + n) % n;
-}
+window.addEventListener("resize", () => { size(); if (READY) { draw(); } });
 
 function boot() {
   size();
-  /* Le ruban devient une règle : on y désigne l'heure qu'on veut voir au lieu
-     de l'attendre. Le maître de l'horloge est seul à tenir le pas, on lui
-     demande donc d'y aller plutôt que de le poser soi-même — deux composants
-     qui écrivent le même pas le feraient diverger. */
-  cv.style.cursor = "pointer";
-  cv.addEventListener("click", e => {
+  /* La valeur d'une heure se lit au survol : plus de barre allumée pour la
+     porter au-dessus d'elle. */
+  cv.addEventListener("mousemove", e => {
     if (!META) { return; }
-    channel.postMessage({
-      type: "seek", step: stepAt(e.clientX - cv.getBoundingClientRect().left) });
+    const r = cv.getBoundingClientRect();
+    const i = Math.floor((e.clientX - r.left) / (r.width / N));
+    if (i < 0 || i >= N) { tipAt(0, 0, null); return; }
+    const v = series().vals[i] * META.cycles.hour.scales[S.measure];
+    tipAt(e.clientX, e.clientY, "<b>" + META.cycles.hour.labels[i] + "</b><br>"
+      + fmt(v, S.measure));
   });
+  cv.addEventListener("mouseleave", () => tipAt(0, 0, null));
   onState();
-  frame();
+  if (NIGHT && !CALM) { frame(); }
 }
 
 /* Le titre dit ce qui est tracé, et seulement cela. Il change avec la
    mesure allumée, puisque c'est elle qui change ce qui est tracé. */
-function onState() { headTitle(MEASURE_TITLE[S.measure]); }
+/* Le jour, le dessin ne change qu'avec la mesure. La nuit, une boucle
+   d'images fait battre les feux de sommet, sauf si le système demande
+   moins de mouvement. */
+/* Le secteur survolé sur la carte ou le ruban prime sur le secteur choisi,
+   le temps du survol. */
+function zoneNow() { return HOVERZ || ZONE; }
+function onState() {
+  const z = zoneNow();
+  headTitle(MEASURE_TITLE[S.measure] + (z ? " · départs de " + z : ""));
+  draw();
+}
+function onZone() { onState(); }
+function onHoverZone() { onState(); }
+function frame() { draw(); requestAnimationFrame(frame); }
 
 function totals(step) {
   /* Somme sur toutes les zones : le ruban parle de la ville entière, la
@@ -5878,29 +5436,25 @@ function totals(step) {
      ne servait qu'à la distance moyenne, qu'additionner donnait 573,7 mi à
      5 h — la somme de quatre-vingt-dix-huit moyennes de zones, un nombre
      sans unité, là où la ville roule 5,65 mi par course. */
-  const n = stepsOf(S.scope);
-  const idx = ((step % n) + n) % n;
-  const a = SERIES[S.scope][S.measure];
+  const n = N, idx = step;
+  const a = SERIES.hour[S.measure];
   let s = 0;
-  for (let z = 0; z < Z; z++) { s += a[z * n + idx]; }
+  for (let z = 0; z < Z; z++) {
+    if (zoneNow() && META.zones[z].area !== zoneNow()) { continue; }
+    s += a[z * n + idx];
+  }
   return s;
 }
 
 let cache = { key: "", max: 1, vals: [] };
 function series() {
-  const key = S.scope + "/" + S.measure;
+  const key = S.measure + "|" + zoneNow();
   if (cache.key !== key) {
-    const n = stepsOf(S.scope);
     const vals = [];
-    for (let i = 0; i < n; i++) { vals.push(totals(i)); }
+    for (let i = 0; i < N; i++) { vals.push(totals(i)); }
     cache = { key: key, vals: vals, max: Math.max(...vals) };
   }
   return cache;
-}
-
-function frame() {
-  if (META) { draw(); }
-  requestAnimationFrame(frame);
 }
 
 /* Un entier pseudo-aléatoire mais stable, dérivé des seuls indices. Les
@@ -5964,8 +5518,8 @@ function quad(p) {
    fait en clarté, où l'œil la lit comme de la distance et non comme une
    catégorie. */
 const MATIERES = {
-  light: [[206, 15, 67], [210, 14, 59], [214, 15, 51], [218, 16, 44]],
-  dark: [[206, 18, 37], [210, 19, 33], [214, 20, 29], [218, 21, 26]]
+  light: [[208, 42, 52], [212, 44, 45], [216, 46, 38], [220, 48, 32]],
+  dark: [[212, 44, 22], [216, 46, 19], [220, 48, 16], [224, 50, 13]]
 };
 
 function hsl(h, s, l, a) {
@@ -6053,6 +5607,9 @@ function jouePoints(x, y, w, hh, idx, a, seuil) {
 /* La matière d'une barre : tirée à l'indice, puis nuancée d'immeuble en
    immeuble. Deux voisins de même matière ne sont donc pas de la même
    couleur, ce qui est le cas dans une rue. */
+let EXTREME = {};
+const X_HIGH = NIGHT ? { h: 142, s: 26, l: 38 } : { h: 142, s: 24, l: 54 };
+const X_LOW = NIGHT ? { h: 4, s: 36, l: 42 } : { h: 4, s: 34, l: 58 };
 function matiere(idx, here) {
   const tbl = MATIERES[NIGHT ? "dark" : "light"];
   const b = tbl[hash(idx, 3, 5) % tbl.length];
@@ -6062,6 +5619,9 @@ function matiere(idx, here) {
   /* Le pas courant garde le relief de sa matière : il ne change pas de
      couleur, il change de place dans l'échelle des clartés. */
   if (here) { l = NIGHT ? l + 34 : l - 24; s = s + (NIGHT ? -2 : 6); }
+  /* Le plus haut en vert, le plus bas en rouge : on les trouve d'un coup
+     d'œil, et leur chiffre prend la même couleur. */
+  if (EXTREME[idx]) { return EXTREME[idx]; }
   return { h: h, s: s, l: l };
 }
 
@@ -6124,7 +5684,7 @@ function travees(x, y, w, hh, idx, m, a) {
   /* Le jour garde son seuil : une façade claire ne porte qu'un reflet, et
      à cette largeur le reflet et ses meneaux ne seraient que du bruit. La
      nuit descend plus bas, parce qu'une lumière, elle, se voit encore. */
-  if (w < (NIGHT ? 5 : 9) || hh < (NIGHT ? 10 : 12)) { return; }
+  if (w < 5 || hh < 10) { return; }
   const n = Math.max(2, Math.round(w / 5.2));
   const pad = etroit ? 0.8 : 1.6;
   const inner = w - pad * 2;
@@ -6163,7 +5723,7 @@ function travees(x, y, w, hh, idx, m, a) {
     const cols = Math.max(1, Math.floor(inner / pasH));
     const lignes = Math.max(1, Math.floor((hh - 3.5) / pasV));
     const regime = hash(idx, 41, 7) % 5;
-    const seuil = [93, 68, 30, 54, 36][regime];
+    const seuil = [95, 78, 44, 64, 50][regime];
     const aL = aLum(a);
     const noyauL = Math.max(0.6, cols / 4);
     /* Une façade sur cinq passe au vert sur ses derniers étages : la vapeur
@@ -6179,7 +5739,9 @@ function travees(x, y, w, hh, idx, m, a) {
         if (!(tir < seuil || (noyau && tir < 86))) { continue; }
         const fort = hash(idx, r2 * 37 + k, 29) % 100;
         const vif = fort < 13;
-        let al = vif ? 1 : 0.26 + (fort % 44) / 100;
+        /* Façade bleu nuit profond : les fenêtres faibles montent d'un cran
+           pour rester lisibles dessus. */
+        let al = vif ? 1 : 0.5 + (fort % 44) / 100;
         let c2 = (fort % 7 === 0) ? FROID : CHAUD;
         if (vert && r2 >= lignes - 2) { c2 = VERT; al = Math.max(al, 0.75); }
         const px2 = x + pad + k * pasH + 0.4;
@@ -6245,8 +5807,13 @@ function genre(idx, bw, bh) {
 }
 
 /* Le feu de sommet : le feu rouge d'obstacle, qu'on voit sur toutes les
-   photos de nuit de Manhattan. Une flèche en porte toujours un, et deux
-   superposés sur son mât ; une tour large une fois sur deux.
+   photos de nuit de Manhattan. Une tour sur trois en porte un, et une
+   flèche allumée en porte deux superposés sur son mât : un feu par barre
+   en faisait une guirlande.
+
+   Il clignote, comme un vrai balisage : une pulsation de 1,6 s, décalée
+   d'une tour à l'autre pour qu'elles ne battent pas ensemble. C'est le seul
+   mouvement du ruban, et il ne touche à aucune hauteur.
 
    C'est un balisage d'aviation, pas un ornement : il se voit de loin. Halo
    plus large que celui des fenêtres, et un point de deux pixels par-dessus
@@ -6255,15 +5822,18 @@ function genre(idx, bw, bh) {
    lueur. */
 function couronne(x, y, w, idx, a, fleche) {
   const tir = hash(idx, 71, 3) % 100;
-  if (!fleche && tir > 54) { return; }
+  if (tir > 33) { return; }
   const cx = x + w / 2;
-  const force = fleche ? 1 : 0.88 + (hash(idx, 72, 5) % 12) / 100;
+  const ph = (hash(idx, 73, 1) % 100) / 100;
+  const bat = CALM ? 1 : 0.5 + 0.5 * Math.sin(2 * Math.PI * (Date.now() / 1600 + ph));
+  const force = (fleche ? 1 : 0.88 + (hash(idx, 72, 5) % 12) / 100)
+              * (0.15 + 0.85 * bat);
   const aL = aLum(a);
-  lampe(cx, y + 1.8, ROUGE, force, aL, fleche ? 6.6 : 5.2, y);
+  lampe(cx, y + 1.8, ROUGE, force, aL, fleche ? 8.5 : 7, y);
   ctx.globalAlpha = Math.min(1, aL * force);
   ctx.fillStyle = teinte(ROUGE);
   ctx.fillRect(cx - 1, y + 0.8, 2, 2);
-  if (fleche || tir < 24) {
+  if (fleche) {
     lampe(cx, y + 6.4, ROUGE, force * 0.82, aL, 3.6, y);
   }
 }
@@ -6327,7 +5897,7 @@ function skyline(w, solY, top) {
   ctx.globalAlpha = 1;
 }
 
-/* La pente de la rue, et le plancher d'opacité des barres lointaines.
+/* La pente de la rue.
 
    La pente fait l'oblique : le sol n'est plus horizontal, il part en haut à
    gauche et descend vers le bas à droite. Le loin est donc à gauche, le près
@@ -6341,36 +5911,43 @@ function skyline(w, solY, top) {
 
    0,045, soit deux degrés et demi : de quoi lire la rue, pas de quoi faire
    plonger le ruban. Une vraie direction dix heures vers quatre heures ferait
-   trente degrés, et la rue descendrait de plus que la hauteur du cadre.
+   trente degrés, et la rue descendrait de plus que la hauteur du cadre. */
+const PENTE = 0.045;
 
-   0,62 de plancher, et non 0,30 : sous ce voile, les façades perdaient leurs
-   fenêtres avant de perdre leurs volumes, ce qui est l'inverse de ce que
-   fait la distance. */
-const PENTE = 0.045, AMIN = 0.62;
-
+/* Les hauteurs glissent vers leur nouvelle valeur, comme les chiffres des
+   KPI : un changement de secteur ou de mesure se voit pousser. */
+let SHOWN = null, TICKING = false;
 function draw() {
   const w = cv.clientWidth, h = cv.clientHeight;
   ctx.clearRect(0, 0, w, h);
-  const { vals, max } = series();
-  const n = vals.length;
-  const t = phase();
-  const { span, behind: BEHIND, ahead: AHEAD } = window_();
-  const pitch = w / span;
+  const target = series();
+  const tn = target.vals.map(v => v / (target.max || 1));
+  if (!SHOWN || CALM) { SHOWN = { n: tn.slice(), v: target.vals.slice() }; }
+  let moving = false;
+  for (let i = 0; i < N; i++) {
+    SHOWN.n[i] += (tn[i] - SHOWN.n[i]) * 0.16;
+    SHOWN.v[i] += (target.vals[i] - SHOWN.v[i]) * 0.16;
+    if (Math.abs(tn[i] - SHOWN.n[i]) > 0.002) { moving = true; }
+    else { SHOWN.n[i] = tn[i]; SHOWN.v[i] = target.vals[i]; }
+  }
+  if (moving && !TICKING && !(NIGHT && !CALM)) {
+    TICKING = true;
+    requestAnimationFrame(() => { TICKING = false; draw(); });
+  }
+  const vals = SHOWN.n, max = 1;
+  const pitch = w / N;
   /* La profondeur est retirée de la face : face plus joue font la largeur
-     qu'avait le rectangle plat, donc l'encombrement d'une barre n'a pas
-     changé et l'espacement de la file non plus. */
-  const bw = Math.max(2, Math.min(pitch * 0.58, 26) - DEPTH_X);
-  /* `top` garde au-dessus des barres de quoi écrire la valeur du pas
-     courant, et laisse passer le titre posé en surimpression. L'oblique
-     prend six pixels de plus en bas : la file y descend à droite, et les
-     libellés descendent avec elle. */
-  const base = h - 40, top = 34 + HEAD;
-  const nx = NOW_X * w;
+     qu'avait le rectangle plat. */
+  /* Les 24 h tiennent sur la largeur : la rue se serre, l'immeuble garde
+     sa carrure. À 0,58 la face tombait à huit pixels et perdait ses vitres. */
+  const bw = Math.max(2, Math.min(pitch * 0.8, 30) - DEPTH_X);
+  /* `top` laisse passer le titre posé en surimpression ; l'oblique prend
+     six pixels de plus en bas, où la file descend avec ses libellés. */
+  const base = h - 40, top = 32 + HEAD;
+  const nx = w / 2;
   const solY = px => base + (px - nx) * PENTE;
-  /* Une seule échelle pour toute la file, et c'est celle du point le plus
-     haut du sol : sinon la barre du fond sortirait du cadre, ou il faudrait
-     deux échelles — et deux échelles dans un histogramme font un histogramme
-     faux. */
+  /* Une seule échelle pour toute la file, celle du point le plus haut du
+     sol : deux échelles dans un histogramme font un histogramme faux. */
   const dispo = Math.min(solY(0), solY(w)) - top;
   skyline(w, solY, top);
   /* La rue : un filet le long du sol, qui dit la pente. */
@@ -6381,55 +5958,43 @@ function draw() {
   ctx.moveTo(0, solY(0)); ctx.lineTo(w, solY(w));
   ctx.stroke();
   ctx.globalAlpha = 1;
-
-  const scale = META.cycles[S.scope].scales[S.measure];
   ctx.textAlign = "center";
+  const scale = META.cycles.hour.scales[S.measure];
+  const iMax = target.vals.indexOf(target.max),
+        iMin = target.vals.indexOf(Math.min(...target.vals));
+  EXTREME = { [iMax]: X_HIGH, [iMin]: X_LOW };
 
-  /* Du fond vers l'avant : à gauche c'est le loin, donc on commence par là,
-     et les barres proches — à droite — recouvrent les lointaines. */
-  for (let k = -BEHIND; k <= AHEAD; k++) {
-    const idx = ((S.step + k) % n + n) % n;
-    /* La position retire la phase : entre deux pas, tout le ruban glisse
-       d'une fraction de case vers la gauche. */
-    const x = (NOW_X * span + k - t) * pitch;
-    if (x < -pitch || x > w + pitch) { continue; }
+  /* Du fond vers l'avant : à gauche c'est le loin, et les barres proches —
+     à droite — recouvrent les lointaines. */
+  for (let idx = 0; idx < N; idx++) {
+    const x = (idx + 0.5) * pitch;
     const by = solY(x);
-    const v = vals[idx] / max;
-    const bh = Math.max(2, v * dispo);
-    const here = k === 0;
-    /* Les barres loin du présent s'effacent : le ruban n'a pas de bord net,
-       il se perd des deux côtés. */
-    const fade = Math.max(0, 1 - Math.abs(k) / (span * 0.62));
-    ctx.globalAlpha = here ? 1
-      : Math.min(0.95, AMIN + fade * Math.max(0, 0.88 - AMIN));
-    paintBar(x - bw / 2, by, bw, bh, idx, here);
-
-    /* Une graduation sur deux sur les cycles dont le pas est une heure : la
-       journée en pose vingt-quatre et la semaine cent soixante-huit, et à
-       onze pixels de corps les nombres se touchaient. Les heures paires
-       suffisent à situer, et le pas courant garde la sienne quoi qu'il
-       arrive — c'est celui qu'on cherche. L'année n'a que douze pas, elle
-       les garde tous. */
-    const hourly = S.scope === "hour";
-    if (here || !hourly || idx % 2 === 0) {
-      ctx.globalAlpha = here ? 0.95 : Math.min(0.9, AMIN * 0.8 + fade * 0.4);
-      ctx.fillStyle = here ? C.ink : C.dim;
-      ctx.font = (here ? "600 " : "") + "11px system-ui, sans-serif";
-      ctx.fillText(META.cycles[S.scope].short[idx], x, by + 16);
+    const bh = Math.max(2, vals[idx] / max * dispo);
+    /* Pleine opacité : plus de profondeur à simuler par l'effacement, et
+       à 0,95 l'horizon transparaissait sous les façades. */
+    ctx.globalAlpha = 1;
+    paintBar(x - bw / 2, by, bw, bh, idx, false);
+    /* Une graduation sur deux : à onze pixels de corps, vingt-quatre
+       nombres se touchent. */
+    if (idx % 2 === 0) {
+      ctx.globalAlpha = 0.9;
+      ctx.fillStyle = C.dim;
+      ctx.font = "11px system-ui, sans-serif";
+      ctx.fillText(META.cycles.hour.short[idx], x, by + 16);
     }
-    if (here) {
-      /* Le nombre seul, et le dollar quand ce sont des dollars. « courses »
-         écrit au-dessus de la barre répétait le titre à chaque pas, dans le
-         seul endroit du ruban où la place manque. */
+    /* Le maximum et le minimum portent leur valeur au-dessus du toit, dans
+       la teinte de leur façade, éclaircie la nuit pour se lire sur le noir. */
+    if (idx === iMax || idx === iMin) {
+      const m = matiere(idx, false);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = hsl(m.h, m.s + 24, NIGHT ? 66 : 34);
       ctx.font = "600 12px system-ui, sans-serif";
-      ctx.fillStyle = C.ink;
-      const val = vals[idx] * scale;
-      ctx.fillText(S.measure === "revenue" ? "$" + FR(val) : FR(val),
-                   x, by - bh - 7);
+      const v = SHOWN.v[idx] * scale;
+      ctx.fillText(S.measure === "revenue" ? "$" + FR(v) : FR(v),
+                   x + DEPTH_X / 2, by - bh + DEPTH_Y - 6);
     }
   }
   ctx.globalAlpha = 1;
-
 }
 </script>
 """
@@ -6438,26 +6003,53 @@ function draw() {
 # Composant 4 — les flux entre arrondissements
 # ---------------------------------------------------------------------------
 _FLOWS = r"""
+<style>
+  .turn { animation: blink 0.9s steps(1, end) infinite; }
+  @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .turn { animation: none; opacity: 0.85; } }
+</style>
 <svg id="svg" style="position:absolute; inset:0; width:100%; height:100%;"></svg>
 <script>
 const SVG = document.getElementById("svg");
 const NS = "http://www.w3.org/2000/svg";
+const NIGHT = CFG.mode === "dark";
 /* Les flux internes à un secteur sont écartés : ils ne décrivent aucun
    déplacement à cette échelle, et le plus gros d'entre eux écraserait tout
    le reste en un seul ruban. Le bloc parle des liaisons. */
 let NODES = null, LINKS = null;
+/* Le secteur choisi, et celui qu'on survole. Choisir un secteur allume son
+   feu arrière à gauche et les phares de ses destinations à droite : le
+   départ est l'arrière du taxi, l'arrivée son avant. Le survol fait battre
+   un clignotant sur le secteur qu'on s'apprête à choisir. */
+/* Le secteur choisi est ZONE, commun à tout le dashboard (voir le socle). */
+let HOVER = null, uid = 0;
 
+/* Les couleurs des optiques. Le fond et l'encre viennent du thème. */
+const LAMP = NIGHT
+  ? { node: "#3d3b38", tail: "#e23b27", front: "#fff2d4", mid: "#b0503f",
+      end: "#fff2d4", tailInk: "#f6b2a0", headInk: "#fff2d4", rest: "#8b8794",
+      turn: "#ffa62b" }
+  : { node: "#d6d2cb", tail: "#c42128", front: "#bebfc6", mid: "#c58f97",
+      end: "#aeb0ba", tailInk: "#8e2216", headInk: C.ink, rest: "#8d8880",
+      turn: "#f08c00" };
 function boot() {
   layout();
   window.addEventListener("resize", () => { layout(); });
-  frame();
+  /* La carte parle sur le canal commun : `hover` pour le clignotant. Le
+     choix, `zone`, est reçu par le socle, qui appelle onZone. */
+  channel.addEventListener("message", e => {
+    const m = e.data;
+    if (m && m.type === "hover") { hover(m.zone || null, true); }
+  });
 }
 
-function flowRows() { return META.flows[S.scope].filter(f => f.s !== f.t); }
+/* Figé sur la période entière : chaque liaison porte la moyenne de ses
+   vingt-quatre heures, en courses par heure. */
+function flowRows() {
+  return META.flows.hour.filter(f => f.s !== f.t)
+    .map(f => ({ ...f, avg: f.v.reduce((a, b) => a + b, 0) / f.v.length }));
+}
 
-/* Les positions sont calculées une fois, sur le total du cycle entier, et ne
-   bougent plus. Un Sankey qui replace ses nœuds à chaque pas saute ; ici
-   seule l'épaisseur des rubans change. */
 function layout() {
   const rows = flowRows();
   const total = {};
@@ -6473,7 +6065,8 @@ function layout() {
   /* Le titre est en surimpression : les nœuds commencent sous lui, sinon le
      plus haut des deux côtés passe derrière le texte. */
   const padTop = pad + HEAD;
-  const padBot = pad + LEGH;
+  // 12 px de plus sous les colonnes pour « Départ » et « Arrivée ».
+  const padBot = pad + LEGH + 12;
   const place = (list, side) => {
     const sum = list.reduce((a, b) => a + total[side + b], 0) || 1;
     /* Le plancher de 8 px est pris sur le budget, pas ajouté par-dessus :
@@ -6492,100 +6085,285 @@ function layout() {
   };
   NODES = { left: place(left, "s"), right: place(right, "t"),
             w: w, h: h, nodeW: nodeW, pad: pad };
-  LINKS = rows.map(f => ({ ...f, max: Math.max(...f.v) }));
-  /* Chaque ruban garde sa place sur le bord du nœud : l'ordre est figé, les
-     épaisseurs seules varient, donc rien ne se croise en cours de route. */
+  LINKS = rows;
+  /* Chaque ruban garde sa place sur le bord du nœud : l'ordre est figé,
+     donc rien ne se croise en cours de route. */
   const cursor = {};
   LINKS.sort((a, b) => META.areas.indexOf(a.t) - META.areas.indexOf(b.t));
   for (const l of LINKS) {
     l.so = cursor["s" + l.s] = (cursor["s" + l.s] || 0);
     l.to = cursor["t" + l.t] = (cursor["t" + l.t] || 0);
-    const share = l.max;
-    cursor["s" + l.s] += share;
-    cursor["t" + l.t] += share;
-  }
-  const share = {};
-  for (const l of LINKS) {
-    share["s" + l.s] = cursor["s" + l.s];
-    share["t" + l.t] = cursor["t" + l.t];
+    cursor["s" + l.s] += l.avg;
+    cursor["t" + l.t] += l.avg;
   }
   for (const l of LINKS) {
-    l.sTotal = share["s" + l.s];
-    l.tTotal = share["t" + l.t];
+    l.sTotal = cursor["s" + l.s];
+    l.tTotal = cursor["t" + l.t];
   }
-  SVG.innerHTML = "";
-  draw(true);
+  draw();
 }
 
 function hex(b) { return META.areaColors[b] || C.dim; }
 
-function draw(rebuild) {
-  if (!NODES) { return; }
-  const t = phase();
-  const n = stepsOf(S.scope);
-  const i = S.step, j = (S.step + 1) % n;
-  const w = NODES.w, nodeW = NODES.nodeW;
-  const x0 = NODES.pad, x1 = w - NODES.pad - nodeW;
-
-  if (rebuild) {
-    for (const side of ["left", "right"]) {
-      for (const b of Object.keys(NODES[side])) {
-        const nd = NODES[side][b];
-        const r = document.createElementNS(NS, "rect");
-        r.setAttribute("x", side === "left" ? x0 : x1);
-        r.setAttribute("y", nd.y0);
-        r.setAttribute("width", nodeW);
-        r.setAttribute("height", nd.h);
-        r.setAttribute("fill", hex(b));
-        r.setAttribute("rx", 1.5);
-        SVG.appendChild(r);
-        const tx = document.createElementNS(NS, "text");
-        tx.setAttribute("x", side === "left" ? x0 + nodeW + 7 : x1 - 7);
-        /* Un nœud trop court ne peut pas porter son libellé en son milieu
-           sans mordre sur le voisin : il le pose au-dessus de son arête. */
-        tx.setAttribute("y", nd.h < 15 ? nd.y0 - 3 : nd.y0 + nd.h / 2 + 4);
-        tx.setAttribute("fill", C.ink);
-        tx.setAttribute("font-size", "11");
-        tx.setAttribute("text-anchor", side === "left" ? "start" : "end");
-        /* Contour de la couleur du fond : le libellé passe au-dessus des
-           rubans sans que rien ne soit masqué. */
-        tx.setAttribute("stroke", C.bg);
-        tx.setAttribute("stroke-width", "3");
-        tx.setAttribute("paint-order", "stroke");
-        tx.textContent = b;
-        SVG.appendChild(tx);
-      }
-    }
-    for (const l of LINKS) {
-      l.path = document.createElementNS(NS, "path");
-      l.path.setAttribute("fill", "none");
-      l.path.setAttribute("stroke", hex(l.s));
-      l.path.setAttribute("stroke-opacity", "0.34");
-      l.path.onmousemove = e => tipAt(e.clientX, e.clientY,
-        "<b>" + l.s + " → " + l.t + "</b><br>"
-        + FR(l.v[S.step]) + " courses");
-      l.path.onmouseleave = () => tipAt(0, 0, null);
-      SVG.appendChild(l.path);
-    }
+function el(tag, attrs, parent) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) { e.setAttribute(k, attrs[k]); }
+  if (parent) { parent.appendChild(e); }
+  return e;
+}
+function grad(defs, stops, x1, x2) {
+  const id = "g" + (uid++);
+  const g = el("linearGradient", { id, gradientUnits: "userSpaceOnUse",
+                                   x1, y1: 0, x2, y2: 0 }, defs);
+  for (const [o, c, a] of stops) {
+    el("stop", { offset: o, "stop-color": c, "stop-opacity": a }, g);
   }
-
-  for (const l of LINKS) {
-    const v = l.v[i] + (l.v[j] - l.v[i]) * t;
-    const a = NODES.left[l.s], b = NODES.right[l.t];
-    if (!a || !b) { continue; }
-    const sw = Math.max(0.6, (v / l.sTotal) * a.h);
-    const ay = a.y0 + (l.so / l.sTotal) * a.h + sw / 2;
-    const by = b.y0 + (l.to / l.tTotal) * b.h
-             + Math.max(0.6, (v / l.tTotal) * b.h) / 2;
-    const mx = (x0 + nodeW + x1) / 2;
-    l.path.setAttribute("stroke-width", sw);
-    l.path.setAttribute("d",
-      "M" + (x0 + nodeW) + "," + ay +
-      "C" + mx + "," + ay + " " + mx + "," + by + " " + x1 + "," + by);
-  }
+  return "url(#" + id + ")";
+}
+function blurF(defs, sd) {
+  const id = "f" + (uid++);
+  const f = el("filter", { id, x: "-60%", y: "-60%", width: "220%",
+                           height: "220%" }, defs);
+  el("feGaussianBlur", { stdDeviation: sd }, f);
+  return "url(#" + id + ")";
 }
 
-function onState() { layout(); }
-function frame() { if (META) { draw(false); } requestAnimationFrame(frame); }
+function geom(l) {
+  const a = NODES.left[l.s], b = NODES.right[l.t];
+  if (!a || !b) { return null; }
+  const x0 = NODES.pad + NODES.nodeW, x1 = NODES.w - NODES.pad - NODES.nodeW;
+  const sw = Math.max(0.6, (l.avg / l.sTotal) * a.h);
+  const ay = a.y0 + (l.so / l.sTotal) * a.h + sw / 2;
+  const by = b.y0 + (l.to / l.tTotal) * b.h
+           + Math.max(0.6, (l.avg / l.tTotal) * b.h) / 2;
+  const mx = (x0 + x1) / 2;
+  return { sw, d: "M" + x0 + "," + ay + "C" + mx + "," + ay + " "
+                  + mx + "," + by + " " + x1 + "," + by };
+}
+
+function tip(p, l) {
+  p.onmousemove = e => tipAt(e.clientX, e.clientY,
+    "<b>" + l.s + " → " + l.t + "</b><br>" + FR(l.avg) + " courses par heure");
+  p.onmouseleave = () => tipAt(0, 0, null);
+}
+
+/* Une optique. La nuit, un verre qui brille. Le jour, un simple dégradé en
+   travers du bloc, dont les couleurs sont relevées sur la photo d'un vrai feu
+   arrière et d'un vrai phare, sans leurs noirs. */
+const GLASS = {
+  rear: [[0, "#b43031"], [0.3, "#c42128"], [0.55, "#c64450"],
+         [0.7, "#edebf2"], [0.82, "#edebf2"], [0.92, "#c33135"],
+         [1, "#b43031"]],
+  front: [[0, "#a8a7a7"], [0.2, "#bebfc6"], [0.45, "#f1efea"],
+          [0.62, "#fbfbfe"], [0.82, "#cecbcb"], [1, "#a8a7a7"]],
+};
+function lampBody(g, x, y, w, h, rear) {
+  if (NIGHT) {
+    el("rect", { x, y, width: w, height: h, rx: 2,
+                 fill: rear ? LAMP.tail : LAMP.front }, g);
+    el("rect", { x: x + 2, y: y + 1.5, width: 2, height: Math.max(0, h - 3),
+                 rx: 1, fill: "#ffffff", opacity: rear ? 0.3 : 0.7 }, g);
+    return;
+  }
+  const id = "v" + (uid++);
+  const gr = el("linearGradient", { id, x1: 0, y1: 0, x2: 1, y2: 0 }, g);
+  for (const [o, c] of GLASS[rear ? "rear" : "front"]) {
+    el("stop", { offset: o, "stop-color": c }, gr);
+  }
+  el("rect", { x, y, width: w, height: h, rx: 2, fill: "url(#" + id + ")" }, g);
+}
+
+function draw() {
+  if (!NODES) { return; }
+  SVG.innerHTML = "";
+  const nodeW = NODES.nodeW;
+  const x0 = NODES.pad, x1 = NODES.w - NODES.pad - nodeW;
+  const defs = el("defs", {}, SVG);
+  const blur = blurF(defs, 5), soft = blurF(defs, 3);
+
+  /* Ce que chaque destination reçoit du départ choisi : son phare brille
+     d'autant plus. */
+  const recv = {};
+  let rmax = 0;
+  for (const l of LINKS) {
+    if (l.s === ZONE) { recv[l.t] = l.avg; rmax = Math.max(rmax, l.avg); }
+  }
+  const pow = n => recv[n] ? 0.3 + 0.7 * recv[n] / rmax : 0;
+
+  /* Les autres liaisons au fond. Sans choix, c'est la vue de base : chaque
+     liaison à la couleur de son départ. */
+  const rest = el("g", {}, SVG);
+  for (const l of LINKS) {
+    if (l.s === ZONE) { continue; }
+    const p = geom(l);
+    if (!p) { continue; }
+    tip(el("path", { d: p.d, fill: "none", stroke: ZONE ? LAMP.rest : hex(l.s),
+                     "stroke-width": p.sw,
+                     "stroke-opacity": ZONE ? 0.064 : 0.34 }, rest), l);
+  }
+
+  /* Les courses du secteur choisi deviennent des traînées : rouge au
+     départ, blanc à l'arrivée, avec un halo aux deux bouts seulement. */
+  let chosen = null;
+  if (ZONE) {
+    const trail = grad(defs, [["0", LAMP.tail, 0.95], ["0.5", LAMP.mid, 0.45],
+                              ["1", LAMP.end, 0.95]], x0 + nodeW, x1);
+    const halo = grad(defs, [["0", LAMP.tail, 1], ["0.22", LAMP.tail, 0],
+                             ["0.78", LAMP.front, 0], ["1", LAMP.end, 1]],
+                      x0 + nodeW, x1);
+    const g = el("g", NIGHT ? { style: "mix-blend-mode:screen" } : {}, SVG);
+    chosen = g;
+    const hg = el("g", { filter: soft, opacity: NIGHT ? 0.75 : 0.35,
+                         "pointer-events": "none" }, g);
+    for (const l of LINKS) {
+      if (l.s !== ZONE) { continue; }
+      const p = geom(l);
+      if (!p) { continue; }
+      el("path", { d: p.d, fill: "none", stroke: halo,
+                   "stroke-width": p.sw + Math.min(8, p.sw) }, hg);
+      tip(el("path", { d: p.d, fill: "none", stroke: trail,
+                       "stroke-width": p.sw,
+                       "stroke-opacity": NIGHT ? 0.8 : 0.7 }, g), l);
+    }
+  }
+
+  const lights = el("g", NIGHT ? { style: "mix-blend-mode:screen",
+                                   "pointer-events": "none" }
+                               : { "pointer-events": "none" }, SVG);
+  /* Le clignotant se glisse sous les blocs et les noms. */
+  const hovAt = el("g", { "pointer-events": "none" }, SVG);
+  const top = el("g", {}, SVG);
+  const names = [];
+  for (const side of ["left", "right"]) {
+    const rear = side === "left", x = rear ? x0 : x1;
+    for (const name of Object.keys(NODES[side])) {
+      const n = NODES[side][name];
+      const k = rear ? (name === ZONE ? 1 : 0) : pow(name);
+      if (k > 0) {
+        el("rect", { x: x - 3, y: n.y0 - 3, width: nodeW + 6, height: n.h + 6,
+                     rx: 4, fill: rear ? LAMP.tail : LAMP.front,
+                     filter: blur,
+                     opacity: (NIGHT ? (rear ? 0.8 : 0.6) : 0.35) * k }, lights);
+        lampBody(top, x, n.y0, nodeW, n.h, rear);
+      } else {
+        /* Un secteur qui n'est pas dans le choix n'est pas une lampe : un
+           bloc neutre. */
+        el("rect", { x, y: n.y0, width: nodeW, height: n.h, rx: 1.5,
+                     fill: ZONE ? LAMP.node : hex(name) }, top);
+      }
+      /* Un nœud trop court ne peut pas porter son libellé en son milieu
+         sans mordre sur le voisin : il le pose au-dessus de son arête. */
+      const label = el("text", { x: rear ? x + nodeW + 7 : x - 7,
+                   y: n.h < 15 ? n.y0 - 3 : n.y0 + n.h / 2 + 4,
+                   "text-anchor": rear ? "start" : "end", "font-size": 11,
+                   "font-weight": k > 0 ? 600 : 400,
+                   fill: k > 0 ? (rear ? LAMP.tailInk : LAMP.headInk)
+                               : (ZONE ? C.dim : C.ink),
+                   /* Contour de la couleur du fond : le libellé passe
+                      au-dessus des rubans sans rien masquer. */
+                   stroke: C.bg, "stroke-width": 3, "paint-order": "stroke",
+                   "pointer-events": "none" }, top);
+      label.textContent = name;
+      names.push({ name, rear, label });
+      const hit = el("rect", { x: rear ? x : x - 110, y: n.y0 - 2,
+                               width: nodeW + 110,
+                               height: Math.max(n.h, 14) + 4,
+                               fill: "transparent", style: "cursor:pointer" }, top);
+      hit.onmouseenter = () => hover(name);
+      hit.onmouseleave = () => hover(null);
+      hit.onclick = () => pick(name === ZONE ? null : name);
+    }
+  }
+  /* Sous chaque colonne, ce qu'elle représente. */
+  for (const [side, word] of [["left", "Départ"], ["right", "Arrivée"]]) {
+    const bot = Math.max(...Object.values(NODES[side]).map(n => n.y1));
+    const t = el("text", { x: side === "left" ? x0 : x1 + nodeW, y: bot + 12,
+                           "text-anchor": side === "left" ? "start" : "end",
+                           "font-size": 9, fill: C.dim, "pointer-events": "none" }, top);
+    t.textContent = word;
+  }
+  /* Les halos du clignotant passent au-dessus des blocs. */
+  const lampAt = el("g", { "pointer-events": "none" }, SVG);
+  NODES.c = { hovAt, lampAt, soft, x0, x1, names,
+              fade: [rest, lights, chosen].filter(Boolean) };
+  drawHover();
+}
+
+/* Les gris de Manhattan se perdent sur le noir : la nuit, le ruban survolé
+   est éclairci. */
+function vivid(b) {
+  const c = hex(b);
+  if (!NIGHT || !/^#[0-9a-f]{6}$/i.test(c)) { return c; }
+  return "rgb(" + [1, 3, 5].map(i => {
+    const v = parseInt(c.slice(i, i + 2), 16);
+    return Math.round(v + (255 - v) * 0.4);
+  }).join(",") + ")";
+}
+
+/* Le clignotant : tout le reste s'efface, les courses du secteur survolé
+   passent en pleine couleur, et un halo orange bat aux deux bouts de chaque
+   ruban et autour des blocs concernés. */
+function drawHover() {
+  const c = NODES && NODES.c;
+  if (!c) { return; }
+  c.hovAt.innerHTML = "";
+  c.lampAt.innerHTML = "";
+  const live = HOVER && HOVER !== ZONE && NODES.left[HOVER];
+  for (const g of c.fade) { g.style.opacity = live ? 0.22 : ""; }
+  for (const n of c.names) {
+    const lit = live && (n.rear ? n.name === HOVER
+      : LINKS.some(l => l.s === HOVER && l.t === n.name));
+    n.label.style.opacity = live && !lit ? 0.35 : "";
+    n.label.style.fontWeight = live && lit ? 700 : "";
+    n.label.style.fill = live && lit ? C.ink : "";
+  }
+  if (!live) { return; }
+  const nodeW = NODES.nodeW;
+  const off = el("g", {}, c.hovAt);
+  const on = el("g", { class: "turn",
+                       style: NIGHT ? "mix-blend-mode:screen" : "" }, c.hovAt);
+  const ends = grad(c.hovAt, [["0", LAMP.turn, 1], ["0.08", LAMP.turn, 0],
+                              ["0.92", LAMP.turn, 0], ["1", LAMP.turn, 1]],
+                    c.x0 + nodeW, c.x1);
+  const glow = el("g", { filter: c.soft, opacity: NIGHT ? 0.7 : 0.6 }, on);
+  const dest = [];
+  for (const l of LINKS) {
+    if (l.s !== HOVER) { continue; }
+    const p = geom(l);
+    if (!p) { continue; }
+    dest.push(l.t);
+    el("path", { d: p.d, fill: "none", stroke: vivid(l.s),
+                 "stroke-width": Math.max(1.4, p.sw),
+                 "stroke-opacity": 0.92 }, off);
+    el("path", { d: p.d, fill: "none", stroke: ends,
+                 "stroke-width": p.sw * 1.15 }, glow);
+  }
+  const lamps = el("g", { class: "turn" }, c.lampAt);
+  const ring = (n, x) => el("rect", {
+    x: x - 2, y: n.y0 - 2, width: nodeW + 4, height: n.h + 4, rx: 3,
+    fill: LAMP.turn, filter: c.soft, opacity: NIGHT ? 0.65 : 0.55 }, lamps);
+  ring(NODES.left[HOVER], c.x0);
+  for (const t of dest) { if (NODES.right[t]) { ring(NODES.right[t], c.x1); } }
+}
+
+/* `quiet` : l'ordre vient du canal, on ne le renvoie pas. */
+function hover(name, quiet) {
+  if (name === HOVER) { return; }
+  HOVER = name;
+  /* Sans secteur choisi, le survol montre déjà les optiques du choix : feu
+     arrière et phares. Le clignotant reste pour un second secteur survolé
+     quand un premier est choisi. */
+  if (!ZONE) {
+    if (HOVER && NODES && NODES.left[HOVER]) {
+      ZONE = HOVER;
+      try { draw(); } finally { ZONE = null; }
+    } else { draw(); }
+  } else { drawHover(); }
+  if (!quiet) { channel.postMessage({ type: "hover", zone: name }); }
+}
+function pick(name) { setZone(name); }
+function onZone() { HOVER = null; draw(); }
+
+function onState() {}
 </script>
 """
