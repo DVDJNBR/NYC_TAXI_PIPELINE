@@ -72,6 +72,8 @@ FLOWS = ROOT / "data" / "reference" / "nyc_flows.json"
 # deux 404 et des plaques en police système, sur la page déployée seulement.
 FONTS = ROOT / "assets" / "fonts"
 ZONE_CYCLE = ROOT / "data" / "aggregates" / "zone_cycle.parquet"
+# La même table vue de la zone d'arrivée ; J l'écrit avec la première.
+ZONE_CYCLE_IN = ROOT / "data" / "aggregates" / "zone_cycle_in.parquet"
 OD_CYCLE = ROOT / "data" / "aggregates" / "od_cycle.parquet"
 DUR_CYCLE = ROOT / "data" / "aggregates" / "dur_cycle.parquet"
 
@@ -156,14 +158,15 @@ MIN_TRIPS_PER_DAY = 1.0
 
 
 def available() -> bool:
-    return (GEO.exists() and ZONE_CYCLE.exists() and OD_CYCLE.exists()
+    return (GEO.exists() and ZONE_CYCLE.exists() and ZONE_CYCLE_IN.exists()
+            and OD_CYCLE.exists()
             and DUR_CYCLE.exists())
 
 
 # Numéro de forme du payload. Il entre dans la clé du cache : sans lui, un
 # changement de structure ne serait pas vu tant que les agrégats ne sont pas
 # reconstruits, et le composant lirait un fichier à l'ancien format.
-PAYLOAD_VERSION = 21
+PAYLOAD_VERSION = 22
 
 
 @st.cache_data(show_spinner=False)
@@ -229,6 +232,20 @@ def _compute() -> dict:
     zc_area = zc["ZONE_ID"].map(area_of)
     by_area = {a: _city(zc[zc_area == a], od[od["PU_AREA"] == a])
                for a in nyc_zones.AREAS}
+    # Les mêmes, vues de l'arrivée : le bouton « arrivées » du ruban fait
+    # parler les cadrans et les immeubles des courses qui entrent dans le
+    # quartier. Les immeubles n'ont besoin que de la journée par mesure.
+    zi = pd.read_parquet(ZONE_CYCLE_IN)
+    zi_area = zi["ZONE_ID"].map(area_of)
+    by_area_in = {a: _city(zi[zi_area == a], od[od["DO_AREA"] == a])
+                  for a in nyc_zones.AREAS}
+    zi_hour = zi[zi["SCOPE"] == "hour"]
+    profile_in = {
+        a: {m: [round(float(x), 3) for x in
+                zi_hour[zi_area[zi_hour.index] == a].groupby("STEP")[col].sum()
+                       .reindex(range(24)).fillna(0.0)]
+            for m, col in COLUMNS.items()}
+        for a in nyc_zones.AREAS}
 
     meta = {
         "zones": [
@@ -242,6 +259,8 @@ def _compute() -> dict:
         "cycles": {k: {**v, "scales": scales[k]} for k, v in CYCLES.items()},
         "city": _city(zc, od),
         "cityByArea": by_area,
+        "cityByAreaIn": by_area_in,
+        "profileIn": profile_in,
         "dur": _dur(dur),
         "flows": _flows(od),
         "areas": nyc_zones.AREAS,
@@ -789,6 +808,9 @@ let LEGH = 0, FARSEEN = [], SI_AT = null, EWR_AT = null;
 const LEG_EL = document.getElementById("legend");
 
 function drawLegend() {
+  /* La carte écrit sa propre légende (timeKey) : la liste des secteurs
+     s'affichait sous elle le temps du chargement. */
+  if (typeof timeKey === "function") { return; }
   if (!CFG.legend || !META.areas) { LEG_EL.remove(); return; }
   LEG_EL.innerHTML = META.areas.map(n =>
     '<span><i style="background:' + (META.areaColors[n] || C.dim)
@@ -907,7 +929,8 @@ channel.addEventListener("message", e => {
 /* Les séries de ville du quartier survolé ou choisi, ou de la ville entière. */
 function cityOf() {
   const z = HOVERZ || ZONE;
-  return (z && META.cityByArea && META.cityByArea[z]) || META.city;
+  const by = S && S.dir === "in" ? META.cityByAreaIn : META.cityByArea;
+  return (z && by && by[z]) || META.city;
 }
 
 function phase() {
@@ -1245,7 +1268,7 @@ function schedule() {
 
 function boot() {
   S.scope = "hour"; S.measure = CFG.measure;
-  S.playing = false;
+  S.playing = false; S.hour = null; S.dir = "out";
   document.getElementById("play").onclick = () => {
     S.playing = !S.playing;
     S.at = Date.now();
@@ -1263,6 +1286,17 @@ function boot() {
 channel.addEventListener("message", e => {
   if (!e.data || !META) { return; }
   if (e.data.type === "hello") { publish(); }
+  /* Une heure choisie sur les immeubles : tout le dashboard la prend.
+     null rend la journée entière. */
+  if (e.data.type === "hour") {
+    S.hour = e.data.hour;
+    publish();
+  }
+  /* Le sens regardé pour la zone choisie : ses départs ou ses arrivées. */
+  if (e.data.type === "dir") {
+    S.dir = e.data.dir === "in" ? "in" : "out";
+    publish();
+  }
   if (e.data.type === "seek") {
     const n = stepsOf(S.scope);
     S.step = ((e.data.step % n) + n) % n;
@@ -3352,14 +3386,21 @@ function onZone() {
 }
 const onHoverZone = onZone;
 
+let KDIR = "out";
 function onState() {
+  /* Départs ou arrivées : d'autres séries, donc d'autres bornes. */
+  if ((S.dir || "out") !== KDIR) {
+    KDIR = S.dir || "out";
+    for (const k in SPARK) { delete SPARK[k]; }
+    for (const k in RANGE) { delete RANGE[k]; }
+  }
   /* Les arcs de la jante suivent la même durée que les compteurs. */
   document.documentElement.style.setProperty("--arc", rollMs() + "ms");
   CELLS.forEach((key, rank) => {
     const cell = document.getElementById("c-" + key);
     const delay = rank * stagger();
     setCell(cell.querySelector(".k-lab"), cellLabel(key));
-    PAINT[key](cell, ALL, delay);
+    PAINT[key](cell, S.hour == null ? ALL : S.hour, delay);
   });
 }
 </script>
@@ -4630,6 +4671,16 @@ function placeSigns() {
   }
 }
 
+/* Un aéroport se choisit comme un quartier : clic sur son pictogramme ou
+   son sigle, second clic pour revenir à la ville entière. */
+const AIR_PICK = {
+  pickable: true,
+  onHover: info => setFocus(info && info.object ? info.object.s : -1),
+  onClick: info => {
+    const z = info && info.object && info.object.area;
+    if (z) { setZone(z === ZONE ? null : z); }
+  },
+};
 function staticLayers() {
   const out = [];
   out.push(new deck.PolygonLayer({
@@ -4758,7 +4809,7 @@ function staticLayers() {
     }));
     /* L'avion sur sa piste, au-dessus du sigle. */
     out.push(new deck.IconLayer({
-      id: "air-icon", data: AIRPORTS, pickable: false,
+      id: "air-icon", data: AIRPORTS, ...AIR_PICK,
       getPosition: d => [d.lon, d.lat, ALT + LABEL_LIFT],
       getIcon: d => ({ id: d.code, width: 64, height: 56, anchorY: 28,
         url: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(
@@ -4829,7 +4880,7 @@ function staticLayers() {
       parameters: { depthTest: false },
     }));
     out.push(new deck.TextLayer({
-      id: "air-text", data: AIRPORTS, pickable: false,
+      id: "air-text", data: AIRPORTS, ...AIR_PICK,
       getPosition: d => [d.lon, d.lat, ALT + LABEL_LIFT],
       getText: d => d.code, getSize: 10.5, sizeUnits: "pixels",
       fontFamily: "Archivo, Helvetica Neue, Arial, sans-serif",
@@ -4844,7 +4895,7 @@ function staticLayers() {
   return out;
 }
 
-let ZC = {}, OD = [], VMAX = 1, DIR = [], DMAX = 1, PARTS = [], LOOP = 60, TRIPLAYER = null, FLOWMODE = "amber", FLOWLAYER = null, FLOWKEY = "";
+let ZC = {}, OD = [], ODIR = [], VMAX = 1, DIR = [], DMAX = 1, PARTS = [], LOOP = 60, TRIPLAYER = null, FLOWMODE = "amber", FLOWLAYER = null, FLOWKEY = "";
 const F_DEP = [79, 195, 247], F_ARR = [255, 173, 66], F_ONE = [255, 196, 92];
 const F_DUR = [[4, [255, 244, 170]], [12, [255, 173, 66]], [25, [236, 84, 92]],
                [45, [176, 62, 196]], [70, [110, 70, 220]]];
@@ -5182,7 +5233,9 @@ function fitted() {
      cadre : on recule d'un cran tant que l'un d'eux en sort. */
   const keep = AIRNODE.map(d => d.lonlat).concat(["Downtown", "Midtown", "Uptown", "Harlem & North"]
     .map(n => CITY.lonlat[CITY.order.indexOf(n)]).filter(Boolean));
-  for (let k = 0; k < 40; k++) {
+  /* Recentre sur ces repères et dit s'ils tiennent. JFK peut descendre
+     jusqu'au bord bas : la légende est à gauche, lui à droite. */
+  const fits = () => {
     const vp = new deck.WebMercatorViewport({ ...VIEWSTATE, width: W, height: H });
     // Le sol et l'étiquette levée : c'est le nom qui doit tenir sous le titre.
     const q = keep.map(c => vp.project([c[0], c[1], ROAD_Z]))
@@ -5190,14 +5243,14 @@ function fitted() {
     const xs = q.map(v => v[0]), ys = q.map(v => v[1]);
     const x0 = Math.min(...xs), x1 = Math.max(...xs);
     const y0 = Math.min(...ys), y1 = Math.max(...ys);
-    // Recentré sur ces repères, entre le titre et la légende.
-    // Serré : JFK près du bas, Manhattan près du haut.
-    const t = HEAD + 16, b = H - LEGH + 6;
+    const t = HEAD + 16, b = H - 8;
     const c = vp.unproject([(x0 + x1) / 2, (y0 + y1) / 2 - (t + b) / 2 + H / 2]);
     VIEWSTATE.longitude = c[0]; VIEWSTATE.latitude = c[1];
-    if (x1 - x0 < W - 2 * M && y1 - y0 < b - t) { break; }
-    VIEWSTATE.zoom -= 0.02;
-  }
+    return x1 - x0 < W - 2 * M && y1 - y0 < b - t;
+  };
+  // Serré au plus près : on avance tant que tout tient, puis on recule.
+  for (let k = 0; k < 60 && fits(); k++) { VIEWSTATE.zoom += 0.02; }
+  for (let k = 0; k < 60 && !fits(); k++) { VIEWSTATE.zoom -= 0.02; }
   /* Newark et Staten Island ne sont nommés que si leur nom tient dans le
      cadre : coupé au bord, il faisait une erreur. */
   { const vp = new deck.WebMercatorViewport({ ...VIEWSTATE, width: W, height: H });
@@ -5242,13 +5295,13 @@ async function boot() {
   /* Tous les trajets zone à zone, moyenne de la période : [origine,
      destination, courses/h, durée médiane en minutes]. */
   { const fl = await (await fetch(staticUrl("nyc_flows.json"))).json();
-    ZC = fl.zc; OD = fl.od; }
+    // ODIR garde les trajets orientés : OD est réécrit plus bas en paires.
+    ZC = fl.zc; OD = fl.od; ODIR = fl.od; }
   /* Les points voyagent dans le sens des courses : un jeu par trajet
      orienté. Un gros flux a des points plus gros et plus nombreux ; le
      temps du parcours suit la durée médiane comptée du trajet, donc un
      point lent est un trajet long. */
-  DIR = OD.filter(f => f[0] !== f[1] && ZC[f[0]] && ZC[f[1]]
-                       && (!ZONE || ZC[f[0]][2] === ZONE));
+  DIR = odNow();
   DMAX = Math.max(...DIR.map(f => f[2]));
   /* Chaque course devient une comète : une tête nette et une traîne qui
      s'efface, dessinées par le GPU (TripsLayer). Le nombre de comètes par
@@ -5303,7 +5356,7 @@ async function boot() {
   AIRNODE = (CITY.air && CITY.air.node) || [];
   AIRS = AIRNODE.map((n, k) => CITY.lonlat.length + k);
   AIRPORTS = AIRNODE.map((n, k) => ({
-    code: n.code, lon: n.lonlat[0], lat: n.lonlat[1], s: AIRS[k],
+    code: n.code, lon: n.lonlat[0], lat: n.lonlat[1], s: AIRS[k], area: n.area,
     rgb: rgb((META.areaColors || {})[n.area] || C.dim) }));
   fatten();
   deckgl = new deck.DeckGL({
@@ -5339,13 +5392,30 @@ async function boot() {
   frame();
 }
 
-function onState() { if (CITY) { build(); } }
+/* Les trajets de l'heure choisie, ou de la journée entière : [origine,
+   destination, courses/h, durée]. À une heure donnée, seules les paires
+   qui ont leur détail horaire sont tracées (97 % des courses). */
+/* Avec une zone choisie, ses départs ou ses arrivées selon le bouton du
+   ruban ; les traits vont toujours dans le sens de la course. */
+function odNow() {
+  const h = S.hour ?? null, k = S.dir === "in" ? 1 : 0;
+  return ODIR.filter(f => f[0] !== f[1] && ZC[f[0]] && ZC[f[1]]
+                        && (!ZONE || ZC[f[k]][2] === ZONE)
+                        && (h == null || (f[4] && f[4][h] > 0)))
+    .map(f => [f[0], f[1], h == null ? f[2] : f[4][h], f[3]]);
+}
+let HOUR_SEEN = null;
+function onState() {
+  if (!CITY) { return; }
+  const key = (S.hour ?? "") + "|" + (S.dir || "out");
+  if (key !== HOUR_SEEN) { HOUR_SEEN = key; onZone(); }
+  build();
+}
 /* Un autre quartier : le sol se rallume, et les courants ne gardent que les
    courses qui partent de lui. */
 function onZone() {
   if (!CITY) { return; }
-  DIR = OD.filter(f => f[0] !== f[1] && ZC[f[0]] && ZC[f[1]]
-                       && (!ZONE || ZC[f[0]][2] === ZONE));
+  DIR = odNow();
   FPARTS = [];
   /* Un quartier sans liaison laisse la carte sans courants plutôt que de
      tirer des particules dans un champ vide. */
@@ -5406,6 +5476,24 @@ function boot() {
       + fmt(v, S.measure));
   });
   cv.addEventListener("mouseleave", () => tipAt(0, 0, null));
+  /* Un clic sur un immeuble choisit son heure pour tout le dashboard ; un
+     second clic sur la même rend la journée entière. */
+  /* Un clic à côté des immeubles, dans le ciel, ou Échap, rend la journée
+     entière : il faut un endroit où cliquer pour annuler. */
+  const hitAt = e => {
+    const r = cv.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+    return HITS.findIndex(h => h && x >= h.x0 && x <= h.x1 && y >= h.top - 6 && y <= h.bot + 18);
+  };
+  cv.addEventListener("click", e => {
+    if (!META) { return; }
+    const i = hitAt(e);
+    const hour = i < 0 || i === S.hour ? null : i;
+    if (hour !== (S.hour ?? null)) { channel.postMessage({ type: "hour", hour }); }
+  });
+  cv.addEventListener("mousemove", e => { cv.style.cursor = hitAt(e) >= 0 || S.hour != null ? "pointer" : ""; });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && S.hour != null) { channel.postMessage({ type: "hour", hour: null }); }
+  });
   onState();
   if (NIGHT && !CALM) { frame(); }
 }
@@ -5418,9 +5506,12 @@ function boot() {
 /* Le secteur survolé sur la carte ou le ruban prime sur le secteur choisi,
    le temps du survol. */
 function zoneNow() { return HOVERZ || ZONE; }
+let HITS = [];   // la silhouette cliquable de chaque immeuble, posée par draw()
 function onState() {
   const z = zoneNow();
-  headTitle(MEASURE_TITLE[S.measure] + (z ? " · départs de " + z : ""));
+  headTitle(MEASURE_TITLE[S.measure]
+            + (z ? (S.dir === "in" ? " · arrivées à " : " · départs de ") + z : "")
+            + (S.hour == null ? "" : " · " + META.cycles.hour.labels[S.hour]));
   draw();
 }
 function onZone() { onState(); }
@@ -5437,6 +5528,12 @@ function totals(step) {
      5 h — la somme de quatre-vingt-dix-huit moyennes de zones, un nombre
      sans unité, là où la ville roule 5,65 mi par course. */
   const n = N, idx = step;
+  /* Arrivées : la journée du quartier vue de l'arrivée, en unités réelles,
+     ramenée à l'échelle du binaire que draw() réapplique. */
+  if (zoneNow() && S.dir === "in") {
+    return META.profileIn[zoneNow()][S.measure][idx]
+         / META.cycles.hour.scales[S.measure];
+  }
   const a = SERIES.hour[S.measure];
   let s = 0;
   for (let z = 0; z < Z; z++) {
@@ -5448,7 +5545,7 @@ function totals(step) {
 
 let cache = { key: "", max: 1, vals: [] };
 function series() {
-  const key = S.measure + "|" + zoneNow();
+  const key = S.measure + "|" + zoneNow() + "|" + (S.dir || "out");
   if (cache.key !== key) {
     const vals = [];
     for (let i = 0; i < N; i++) { vals.push(totals(i)); }
@@ -5972,22 +6069,25 @@ function draw() {
     const bh = Math.max(2, vals[idx] / max * dispo);
     /* Pleine opacité : plus de profondeur à simuler par l'effacement, et
        à 0,95 l'horizon transparaissait sous les façades. */
-    ctx.globalAlpha = 1;
+    // L'heure choisie reste pleine, les autres s'effacent.
+    const off = S.hour != null && idx !== S.hour;
+    ctx.globalAlpha = off ? 0.3 : 1;
     paintBar(x - bw / 2, by, bw, bh, idx, false);
+    HITS[idx] = { x0: x - bw / 2 - 2, x1: x + bw / 2 + DEPTH_X + 2, top: by - bh, bot: by };
     /* Une graduation sur deux : à onze pixels de corps, vingt-quatre
        nombres se touchent. */
-    if (idx % 2 === 0) {
+    if (idx % 2 === 0 || idx === S.hour) {
       ctx.globalAlpha = 0.9;
-      ctx.fillStyle = C.dim;
-      ctx.font = "11px system-ui, sans-serif";
+      ctx.fillStyle = idx === S.hour ? C.ink : C.dim;
+      ctx.font = (idx === S.hour ? "600 " : "") + "11px system-ui, sans-serif";
       ctx.fillText(META.cycles.hour.short[idx], x, by + 16);
     }
     /* Le maximum et le minimum portent leur valeur au-dessus du toit, dans
        la teinte de leur façade, éclaircie la nuit pour se lire sur le noir. */
-    if (idx === iMax || idx === iMin) {
+    if (idx === iMax || idx === iMin || idx === S.hour) {
       const m = matiere(idx, false);
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = hsl(m.h, m.s + 24, NIGHT ? 66 : 34);
+      ctx.globalAlpha = off ? 0.45 : 1;
+      ctx.fillStyle = EXTREME[idx] ? hsl(m.h, m.s + 24, NIGHT ? 66 : 34) : C.ink;
       ctx.font = "600 12px system-ui, sans-serif";
       const v = SHOWN.v[idx] * scale;
       ctx.fillText(S.measure === "revenue" ? "$" + FR(v) : FR(v),
@@ -6007,8 +6107,41 @@ _FLOWS = r"""
   .turn { animation: blink 0.9s steps(1, end) infinite; }
   @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0; } }
   @media (prefers-reduced-motion: reduce) { .turn { animation: none; opacity: 0.85; } }
+  /* Le sélecteur du sens, sous le ruban, entre « Départ » et « Arrivée » :
+     deux touches de baladeur dans un logement creux. La touche prise est
+     enfoncée (ombre intérieure, teinte plus sombre), l'autre est en relief.
+     On voit les deux choix et celui qui est pris, sans texte. */
+  #sens { position: absolute; left: 50%; bottom: 2px; transform: translateX(-50%);
+          display: flex; gap: 2px; padding: 2px; height: 24px; border-radius: 12px;
+          background: linear-gradient(#dcd8d2, #e8e5e0);
+          box-shadow: inset 0 1px 2.5px rgba(40,30,20,0.28), 0 1px 0 rgba(255,255,255,0.8); }
+  #sens[hidden] { display: none; }
+  #sens button { display: flex; align-items: center; justify-content: center;
+                 width: 30px; height: 100%; padding: 0; border: 0; border-radius: 10px;
+                 cursor: pointer; color: #8a8692;
+                 background: linear-gradient(#ffffff, #ebe8e3);
+                 box-shadow: 0 1px 1.5px rgba(40,30,20,0.3), 0 0 0 0.5px rgba(40,30,20,0.12),
+                             inset 0 1px 0 #ffffff;
+                 transition: box-shadow .12s, background .12s, transform .12s; }
+  #sens button:hover { color: #4a4656; }
+  #sens button:active { transform: translateY(0.5px); }
+  #sens button[aria-checked="true"] {
+    cursor: default; color: #fbfaf8; transform: translateY(0.5px);
+    background: linear-gradient(#9c98a3, #b1aeb7);
+    box-shadow: inset 0 1.5px 3px rgba(30,24,40,0.45), inset 0 -1px 0 rgba(255,255,255,0.25); }
+  #sens.night { background: linear-gradient(#0c0b0a, #171513);
+                box-shadow: inset 0 1px 3px rgba(0,0,0,0.8), 0 1px 0 rgba(255,255,255,0.06); }
+  #sens.night button { color: #8d8996; background: linear-gradient(#3b3836, #2b2826);
+                       box-shadow: 0 1px 1.5px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.1); }
+  #sens.night button:hover { color: #d8d4e0; }
+  #sens.night button[aria-checked="true"] {
+    color: #f2eff6; background: linear-gradient(#55515b, #625e68);
+    box-shadow: inset 0 1.5px 3px rgba(0,0,0,0.65), inset 0 -1px 0 rgba(255,255,255,0.08); }
+  #sens button:focus-visible { outline: 2px solid #6f6a78; outline-offset: 1px; }
+  #sens svg { width: 15px; height: 15px; }
 </style>
 <svg id="svg" style="position:absolute; inset:0; width:100%; height:100%;"></svg>
+<div id="sens" role="radiogroup" aria-label="Sens des courses" hidden></div>
 <script>
 const SVG = document.getElementById("svg");
 const NS = "http://www.w3.org/2000/svg";
@@ -6046,15 +6179,17 @@ function boot() {
 /* Figé sur la période entière : chaque liaison porte la moyenne de ses
    vingt-quatre heures, en courses par heure. */
 function flowRows() {
+  const h = S.hour;
   return META.flows.hour.filter(f => f.s !== f.t)
-    .map(f => ({ ...f, avg: f.v.reduce((a, b) => a + b, 0) / f.v.length }));
+    .map(f => ({ ...f, avg: h == null ? f.v.reduce((a, b) => a + b, 0) / f.v.length
+                                      : f.v[h] }));
 }
 
 function layout() {
   const rows = flowRows();
   const total = {};
   for (const f of rows) {
-    const sum = f.v.reduce((a, b) => a + b, 0);
+    const sum = f.avg;
     total["s" + f.s] = (total["s" + f.s] || 0) + sum;
     total["t" + f.t] = (total["t" + f.t] || 0) + sum;
   }
@@ -6065,8 +6200,8 @@ function layout() {
   /* Le titre est en surimpression : les nœuds commencent sous lui, sinon le
      plus haut des deux côtés passe derrière le texte. */
   const padTop = pad + HEAD;
-  // 12 px de plus sous les colonnes pour « Départ » et « Arrivée ».
-  const padBot = pad + LEGH + 12;
+  // De la place sous les colonnes pour « Départ », « Arrivée » et le bouton.
+  const padBot = pad + LEGH + 16;
   const place = (list, side) => {
     const sum = list.reduce((a, b) => a + total[side + b], 0) || 1;
     /* Le plancher de 8 px est pris sur le budget, pas ajouté par-dessus :
@@ -6185,8 +6320,11 @@ function draw() {
      d'autant plus. */
   const recv = {};
   let rmax = 0;
+  /* Le sens regardé : les départs de ZONE, ou ses arrivées. */
+  const IN = S.dir === "in";
+  const mine = l => ZONE && (IN ? l.t === ZONE : l.s === ZONE) && l.s !== l.t;
   for (const l of LINKS) {
-    if (l.s === ZONE) { recv[l.t] = l.avg; rmax = Math.max(rmax, l.avg); }
+    if (mine(l)) { const o = IN ? l.s : l.t; recv[o] = l.avg; rmax = Math.max(rmax, l.avg); }
   }
   const pow = n => recv[n] ? 0.3 + 0.7 * recv[n] / rmax : 0;
 
@@ -6194,7 +6332,7 @@ function draw() {
      liaison à la couleur de son départ. */
   const rest = el("g", {}, SVG);
   for (const l of LINKS) {
-    if (l.s === ZONE) { continue; }
+    if (mine(l)) { continue; }
     const p = geom(l);
     if (!p) { continue; }
     tip(el("path", { d: p.d, fill: "none", stroke: ZONE ? LAMP.rest : hex(l.s),
@@ -6216,7 +6354,7 @@ function draw() {
     const hg = el("g", { filter: soft, opacity: NIGHT ? 0.75 : 0.35,
                          "pointer-events": "none" }, g);
     for (const l of LINKS) {
-      if (l.s !== ZONE) { continue; }
+      if (!mine(l)) { continue; }
       const p = geom(l);
       if (!p) { continue; }
       el("path", { d: p.d, fill: "none", stroke: halo,
@@ -6238,7 +6376,8 @@ function draw() {
     const rear = side === "left", x = rear ? x0 : x1;
     for (const name of Object.keys(NODES[side])) {
       const n = NODES[side][name];
-      const k = rear ? (name === ZONE ? 1 : 0) : pow(name);
+      const self = name === ZONE ? 1 : 0;
+      const k = rear ? (IN ? pow(name) : self) : (IN ? self : pow(name));
       if (k > 0) {
         el("rect", { x: x - 3, y: n.y0 - 3, width: nodeW + 6, height: n.h + 6,
                      rx: 4, fill: rear ? LAMP.tail : LAMP.front,
@@ -6309,7 +6448,8 @@ function drawHover() {
   c.hovAt.innerHTML = "";
   c.lampAt.innerHTML = "";
   const live = HOVER && HOVER !== ZONE && NODES.left[HOVER];
-  for (const g of c.fade) { g.style.opacity = live ? 0.22 : ""; }
+  // Le clignotant reste discret : la zone choisie se lit encore dessous.
+  for (const g of c.fade) { g.style.opacity = live ? 0.75 : ""; }
   for (const n of c.names) {
     const lit = live && (n.rear ? n.name === HOVER
       : LINKS.some(l => l.s === HOVER && l.t === n.name));
@@ -6325,7 +6465,7 @@ function drawHover() {
   const ends = grad(c.hovAt, [["0", LAMP.turn, 1], ["0.08", LAMP.turn, 0],
                               ["0.92", LAMP.turn, 0], ["1", LAMP.turn, 1]],
                     c.x0 + nodeW, c.x1);
-  const glow = el("g", { filter: c.soft, opacity: NIGHT ? 0.7 : 0.6 }, on);
+  const glow = el("g", { filter: c.soft, opacity: NIGHT ? 0.28 : 0.24 }, on);
   const dest = [];
   for (const l of LINKS) {
     if (l.s !== HOVER) { continue; }
@@ -6333,18 +6473,45 @@ function drawHover() {
     if (!p) { continue; }
     dest.push(l.t);
     el("path", { d: p.d, fill: "none", stroke: vivid(l.s),
-                 "stroke-width": Math.max(1.4, p.sw),
-                 "stroke-opacity": 0.92 }, off);
+                 "stroke-width": Math.max(1, p.sw * 0.5),
+                 "stroke-opacity": 0.55 }, off);
     el("path", { d: p.d, fill: "none", stroke: ends,
                  "stroke-width": p.sw * 1.15 }, glow);
   }
   const lamps = el("g", { class: "turn" }, c.lampAt);
   const ring = (n, x) => el("rect", {
     x: x - 2, y: n.y0 - 2, width: nodeW + 4, height: n.h + 4, rx: 3,
-    fill: LAMP.turn, filter: c.soft, opacity: NIGHT ? 0.65 : 0.55 }, lamps);
+    fill: LAMP.turn, filter: c.soft, opacity: NIGHT ? 0.33 : 0.28 }, lamps);
   ring(NODES.left[HOVER], c.x0);
   for (const t of dest) { if (NODES.right[t]) { ring(NODES.right[t], c.x1); } }
 }
+
+/* Le bouton du sens : une flèche qui s'ouvre en trois pour les départs,
+   trois qui se rejoignent pour les arrivées. Absent sans zone choisie. */
+const SENS = document.getElementById("sens");
+SENS.classList.toggle("night", NIGHT);
+const ARROW = 'fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"';
+const tip3 = y => '<path ' + ARROW + ' d="M17.6 ' + (y - 2.2) + 'L21 ' + y + 'L17.6 ' + (y + 2.2) + '"/>';
+const SENS_ICON = {
+  out: '<path ' + ARROW + ' d="M2 12H6C12 12 13 3.5 20 3.5M6 12H20M6 12C12 12 13 20.5 20 20.5"/>'
+       + tip3(3.5) + tip3(12) + tip3(20.5),
+  in: '<path ' + ARROW + ' d="M3 4C9 4 10 12 15 12M3 12H21M3 20C9 20 10 12 15 12"/>' + tip3(12),
+};
+function paintSens() {
+  SENS.hidden = !ZONE;
+  if (!ZONE) { return; }
+  const cur = S.dir === "in" ? "in" : "out";
+  SENS.innerHTML = ["out", "in"].map(d => {
+    const t = d === "out" ? "Départs de " + ZONE : "Arrivées à " + ZONE;
+    return '<button type="button" role="radio" data-d="' + d + '" aria-checked="' + (d === cur)
+      + '" title="' + t + '" aria-label="' + t + '"><svg viewBox="0 0 24 24" aria-hidden="true">'
+      + SENS_ICON[d] + "</svg></button>";
+  }).join("");
+}
+SENS.onclick = e => {
+  const b = e.target.closest("button");
+  if (b && b.dataset.d !== (S.dir || "out")) { channel.postMessage({ type: "dir", dir: b.dataset.d }); }
+};
 
 /* `quiet` : l'ordre vient du canal, on ne le renvoie pas. */
 function hover(name, quiet) {
@@ -6362,8 +6529,16 @@ function hover(name, quiet) {
   if (!quiet) { channel.postMessage({ type: "hover", zone: name }); }
 }
 function pick(name) { setZone(name); }
-function onZone() { HOVER = null; draw(); }
+function onZone() { HOVER = null; draw(); paintSens(); }
 
-function onState() {}
+/* Une heure choisie ailleurs : les rubans prennent les courses de cette
+   heure. */
+let HOUR_SEEN = null, DIR_SEEN = "out";
+function onState() {
+  if (NODES && (S.hour ?? null) !== HOUR_SEEN) { HOUR_SEEN = S.hour ?? null; layout(); }
+  else if (NODES && (S.dir || "out") !== DIR_SEEN) { draw(); }
+  DIR_SEEN = S.dir || "out";
+  paintSens();
+}
 </script>
 """

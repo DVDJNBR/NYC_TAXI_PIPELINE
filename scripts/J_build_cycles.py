@@ -128,8 +128,14 @@ def denominators() -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["SCOPE", "STEP", "DAYS"])
 
 
-def zone_cycle(con) -> pd.DataFrame:
-    """Une ligne par zone de prise en charge, par cycle et par pas."""
+def zone_cycle(con, zone: str = "PULocationID") -> pd.DataFrame:
+    """Une ligne par zone, par cycle et par pas.
+
+    La zone est celle de prise en charge par défaut ; DOLocationID donne la
+    même table vue de l'arrivée, que le dashboard lit quand on regarde les
+    courses qui arrivent dans un quartier. Le pas reste l'heure de départ,
+    comme pour les flux.
+    """
     parts = []
     for scope, expr in STEPS.items():
         t0 = time.time()
@@ -137,7 +143,7 @@ def zone_cycle(con) -> pd.DataFrame:
             SELECT
                 '{scope}'          AS SCOPE,
                 {expr}             AS STEP,
-                PULocationID::INT  AS ZONE_ID,
+                {zone}::INT  AS ZONE_ID,
                 count(*)           AS TOTAL_TRIPS,
                 sum(total_amount)  AS TOTAL_REVENUE,
                 sum(trip_distance) AS SUM_DISTANCE,
@@ -281,14 +287,9 @@ def dur_cycle(con) -> pd.DataFrame:
     return df
 
 
-def main() -> None:
-    if not list((ROOT / "data" / "yellow_taxi").glob("*.parquet")):
-        sys.exit("Aucun Parquet brut dans data/yellow_taxi/.")
-    OUT.mkdir(parents=True, exist_ok=True)
-    con = duckdb.connect()
-    days = denominators()
-
-    zones = zone_cycle(con).merge(days, on=["SCOPE", "STEP"])
+def per_zone(zones: pd.DataFrame, days: pd.DataFrame) -> pd.DataFrame:
+    """Ramène les sommes d'une table de zones à l'heure moyenne."""
+    zones = zones.merge(days, on=["SCOPE", "STEP"])
     zones["HOURS"] = zones["SCOPE"].map(HOURS)
     # La distance moyenne se prend sur les totaux bruts, avant toute
     # normalisation : c'est un rapport de deux sommes du même pas, donc tout
@@ -306,7 +307,20 @@ def main() -> None:
                 "SUM_MINUTES"):
         zones[col] = zones[col] / per_hour
     zones = zones.drop(columns=["SUM_DISTANCE", "DAYS", "HOURS"])
-    zones.to_parquet(OUT / "zone_cycle.parquet", index=False)
+    return zones
+
+
+def main() -> None:
+    if not list((ROOT / "data" / "yellow_taxi").glob("*.parquet")):
+        sys.exit("Aucun Parquet brut dans data/yellow_taxi/.")
+    OUT.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect()
+    days = denominators()
+
+    for zone, name in (("PULocationID", "zone_cycle"),
+                       ("DOLocationID", "zone_cycle_in")):
+        per_zone(zone_cycle(con, zone), days).to_parquet(
+            OUT / f"{name}.parquet", index=False)
 
     dur_cycle(con).to_parquet(OUT / "dur_cycle.parquet", index=False)
 
@@ -325,7 +339,7 @@ def main() -> None:
     od = od.drop(columns=["SUM_MINUTES", "SUM_DISTANCE", "DAYS", "HOURS"])
     od.to_parquet(OUT / "od_cycle.parquet", index=False)
 
-    for name in ("zone_cycle", "od_cycle", "dur_cycle"):
+    for name in ("zone_cycle", "zone_cycle_in", "od_cycle", "dur_cycle"):
         size = (OUT / f"{name}.parquet").stat().st_size / 1024
         print(f"✓ {name:<12} {size:>6.0f} ko")
 

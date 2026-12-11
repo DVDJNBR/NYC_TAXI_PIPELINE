@@ -58,6 +58,7 @@ FLOWS = ROOT / "data" / "reference" / "nyc_flows.json"
 # Le nombre de pas par cycle, à tenir d'accord avec STEPS de
 # J_build_cycles.py et CYCLES de nyc_live.py.
 CYCLES = {"hour": 24, "dow": 7, "month": 12}
+HOURLY_MIN = 0.02     # courses/h moyennes pour garder le détail horaire
 
 # Les deux aéroports que la maquette dessine, dans l'ordre où le composant
 # les reçoit. Newark n'y est pas : les taxis jaunes n'y chargent pas, et son
@@ -184,6 +185,27 @@ def zone_flows(con, zones: dict) -> dict:
           for z in zones}
     od = [[o, d, round(n / hours, 4), round(m, 1)]
           for o, d, n, m in rows if str(o) in zc and str(d) in zc]
+    # Heure par heure, pour quand on choisit une heure dans le dashboard :
+    # courses de la paire à cette heure divisées par les jours comptés pour
+    # cette heure. Seules les paires d'au moins HOURLY_MIN course/h en
+    # moyenne ont leurs vingt-quatre valeurs ; les autres ne sont pas
+    # tracées à l'heure choisie (moins de 5 % des courses).
+    per_day = {int(r.STEP): int(r.DAYS) for r in
+               days[days.SCOPE == "hour"].itertuples()}
+    big = {(o, d) for o, d, v, _ in od if v >= HOURLY_MIN}
+    hv = {k: [0.0] * 24 for k in big}
+    for o, d, h, n in con.execute(f"""
+        SELECT PULocationID::INT, DOLocationID::INT,
+               hour(tpep_pickup_datetime)::INT, count(*)
+        FROM read_parquet('{J.RAW.as_posix()}', union_by_name = true)
+        WHERE {J.CLEAN} AND PULocationID <> DOLocationID
+        GROUP BY 1, 2, 3
+    """).fetchall():
+        if (o, d) in hv:
+            hv[(o, d)][h] = round(n / per_day[h], 2)
+    for f in od:
+        if (f[0], f[1]) in hv:
+            f.append(hv[(f[0], f[1])])
     return {"zc": zc, "od": od}
 
 

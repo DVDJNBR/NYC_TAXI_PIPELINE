@@ -48,7 +48,9 @@ done
 # passait la garde — et le dashboard tombait sur KeyError: 'MED_MINUTES' au
 # rendu de la carte, en production seulement.
 needs_cycles=0
+# zone_cycle_in (même table vue de l'arrivée) sort de J depuis la version 22.
 if [ ! -f /app/data/aggregates/zone_cycle.parquet ] \
+   || [ ! -f /app/data/aggregates/zone_cycle_in.parquet ] \
    || [ ! -f /app/data/aggregates/od_cycle.parquet ] \
    || [ ! -f /app/data/aggregates/dur_cycle.parquet ]; then
     needs_cycles=1
