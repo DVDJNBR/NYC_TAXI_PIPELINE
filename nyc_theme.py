@@ -854,11 +854,14 @@ def inject_css():
             flex: 0 0 auto !important;
             width: auto !important;
         }}
+        /* L'interrupteur de thème sort du rang : toujours en haut à droite
+           de la page, quelle que soit la largeur de la barre latérale. */
         .st-key-band [data-testid="stElementContainer"]:has(iframe) {{
-            flex: 0 0 72px !important;
-            width: 72px !important;
+            position: fixed !important; top: 17px !important; right: 20px !important;
+            flex: 0 0 52px !important;
+            width: 52px !important;
         }}
-        .st-key-band iframe {{ display: block; width: 72px !important; }}
+        .st-key-band iframe {{ display: block; width: 52px !important; }}
 
         /* Sélecteur de langue : un menu déroulant, pas trois intitulés en
            ligne. Trois codes de deux lettres côte à côte ne se lisaient pas
@@ -1037,24 +1040,6 @@ def inject_css():
 # Icônes du contrôle de thème. `currentColor` les fait suivre l'état de leur
 # cellule (accentuée ou non), et `aria-hidden` évite qu'un lecteur d'écran les
 # annonce en plus du nom accessible du bouton.
-# Icônes du thème : deux pastilles de même diamètre, pleine pour le clair et
-# creuse pour le sombre — le disque plein se lit « éclairé », le cercle vide
-# « éteint ». Les rayons sont accordés (9 contre 7.9 + 1.1 de trait) pour que
-# les deux fassent exactement la même tache. Pas de demi-disque : Streamlit
-# s'en sert pour « System » dans son menu ☰, et un interrupteur à deux
-# positions demande deux pôles opposés. `currentColor` les fait suivre le
-# thème.
-_ICON_LIGHT = (
-    '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">'
-    '<circle cx="12" cy="12" r="9" fill="currentColor"/></svg>'
-)
-_ICON_DARK = (
-    '<svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true">'
-    '<circle cx="12" cy="12" r="7.9" fill="none" stroke="currentColor" stroke-width="2.2"/>'
-    '</svg>'
-)
-
-
 _TOGGLE_JS = r"""
 var KEY2 = 'stActiveTheme-/-v2';
 var KEY1 = 'stActiveTheme-/-v1';
@@ -1095,8 +1080,7 @@ function painted() {
   } catch (e) { return null; }
 }
 
-// Les deux icônes encadrent le rail : le contrôle dit où l'on est par la
-// position de la pastille, et ce que l'on peut faire par l'icône opposée.
+// La pastille est l'astre : soleil plein à droite en clair, croissant à gauche en sombre.
 // `role="switch"` plutôt qu'une case à cocher — c'est bien un état binaire
 // appliqué sur-le-champ, pas un réglage à valider.
 function render(v) {
@@ -1293,36 +1277,39 @@ def band(nav=None):
     p = palette()
     css = f"""
         html, body {{ margin:0; padding:0; background:transparent; height:100%; }}
-        /* Rail coulissant encadré des deux icônes, repris de qlt-eau-FR-24 :
-           14 px d'icône, 6 px de marge, rail de 32x16. Là-bas c'est un
-           st.toggle natif ; ici il faut un interrupteur à nous, parce que le
-           clic doit passer par le commutateur de thème de Streamlit et non
-           par un rerun Python. */
-        #g {{ display: flex; align-items: center; height: 100%;
-              color: {_band_ink()}; }}
-        .ic {{ display: block; line-height: 0; }}
-        .ic.s {{ margin-right: 6px; }}
-        .ic.m {{ margin-left: 6px; }}
+        /* Un interrupteur à nous et non un st.toggle : le clic doit passer
+           par le commutateur de thème de Streamlit, pas par un rerun Python.
+
+           D'après le switch d'alexruix (Uiverse) : la pastille est l'astre,
+           au jaune du logo. Plein à droite sur piste gris clair, c'est le
+           soleil ; une ombre portée en creux le rogne en croissant fin à
+           gauche, sur piste presque noire, c'est la lune. La piste ne suit
+           pas le thème de la page : elle dit l'heure du ciel. */
+        #g {{ display: flex; align-items: center; justify-content: flex-end;
+              height: 100%; }}
         #sw {{
           all: unset;
-          box-sizing: border-box;
-          display: inline-flex; align-items: center;
-          width: 32px; height: 16px; padding: 2px;
-          border-radius: 999px; background: {p['BAR_MUTED']};
-          cursor: pointer;
+          --track: #d4d1cb;
+          position: relative; font-size: 12px;
+          width: 3.5em; height: 2em; border-radius: 30px;
+          background: var(--track);
+          cursor: pointer; transition: background .5s;
         }}
-        #sw[aria-checked="true"] {{ background: {p['NEUTRAL']}; }}
+        #sw[aria-checked="true"] {{ --track: #1c1a18; }}
         #sw:focus-visible {{ outline: 2px solid {p['ACCENT']}; outline-offset: 2px; }}
         .knob {{
-          width: 12px; height: 12px; border-radius: 50%;
-          background: {p['BG_PAGE']};
-          transform: translateX(0);
-          transition: transform 0.15s ease;
+          position: absolute; left: 10%; bottom: 15%;
+          width: 1.4em; height: 1.4em; border-radius: 50%;
+          background: var(--track);
+          transform: translateX(100%);
+          box-shadow: inset 10.5px -2.8px 0 10.5px #d9a441;
+          transition: transform .5s, box-shadow .5s, background .5s;
         }}
-        #sw[aria-checked="true"] .knob {{ transform: translateX(16px); }}
-        /* Sans ceci, le survol vise le SVG ou la pastille, qui n'héritent pas
-           du `title` de l'interrupteur : l'infobulle ne sortirait jamais. */
-        #sw svg, .knob, .ic {{ pointer-events: none; }}
+        #sw[aria-checked="true"] .knob {{
+          transform: translateX(0);
+          box-shadow: inset 6.4px -2.6px 0 0 #d9a441;
+        }}
+        .knob {{ pointer-events: none; }}
     """
     # Cible du rerun déclenché depuis le JavaScript. Le conteneur porte une
     # clé pour obtenir la classe st-key-theme_rerun, que le CSS sort du champ
@@ -1347,9 +1334,7 @@ def band(nav=None):
             (
             f'<style>{css}</style>'
             f'<div id="g">'
-            f'<span class="ic s">{_ICON_LIGHT}</span>'
             f'<button id="sw" role="switch"><span class="knob"></span></button>'
-            f'<span class="ic m">{_ICON_DARK}</span>'
             f'</div><script>{js}</script>'
         ),
             height=26,
